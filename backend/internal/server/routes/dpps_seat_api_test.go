@@ -507,6 +507,69 @@ func (r *dppsAPISeatRepo) SetAccountSchedulingThreshold(_ context.Context, accou
 	return nil
 }
 
+func (r *dppsAPISeatRepo) SetAccountAutoPause(_ context.Context, accountID int64, patch service.DppsSeatAutoPausePatch) (*service.Account, bool, error) {
+	r.st.mu.Lock()
+	defer r.st.mu.Unlock()
+	acc, ok := r.st.accounts[accountID]
+	if !ok || acc.Platform != service.PlatformOpenAI || acc.Type != service.AccountTypeOAuth {
+		return nil, false, service.ErrDppsSeatNotFound
+	}
+	if acc.Extra == nil {
+		acc.Extra = map[string]any{}
+	}
+	apply := func(window string, wp *service.DppsWindowAutoPausePatch) {
+		if wp == nil {
+			return
+		}
+		dk := "auto_pause_" + window + "_disabled"
+		tk := "auto_pause_" + window + "_threshold"
+		switch wp.Mode {
+		case service.DppsAutoPauseModeInherit:
+			delete(acc.Extra, dk)
+			delete(acc.Extra, tk)
+		case service.DppsAutoPauseModeOff:
+			delete(acc.Extra, tk)
+			acc.Extra[dk] = true
+		case service.DppsAutoPauseModeCustom:
+			delete(acc.Extra, dk)
+			acc.Extra[tk] = float64(*wp.ThresholdPercent) / 100.0
+		}
+	}
+	apply("5h", patch.Window5h)
+	apply("7d", patch.Window7d)
+	cleared := false
+	if acc.TempUnschedulableUntil != nil && acc.TempUnschedulableUntil.After(time.Now().UTC()) && service.IsAccountSchedulingThresholdReason(acc.TempUnschedulableReason) {
+		acc.TempUnschedulableUntil = nil
+		acc.TempUnschedulableReason = ""
+		cleared = true
+	}
+	r.st.mutateCount++
+	r.st.outboxEvents = append(r.st.outboxEvents, map[string]any{
+		"event":      service.SchedulerOutboxEventAccountChanged,
+		"account_id": accountID,
+	})
+	cp := *acc
+	return &cp, cleared, nil
+}
+
+func (r *dppsAPISeatRepo) ClearLegacyThresholdPauses(_ context.Context) ([]int64, error) {
+	r.st.mu.Lock()
+	defer r.st.mu.Unlock()
+	var ids []int64
+	now := time.Now().UTC()
+	for id, acc := range r.st.accounts {
+		if acc.Platform != service.PlatformOpenAI || acc.Type != service.AccountTypeOAuth {
+			continue
+		}
+		if acc.TempUnschedulableUntil != nil && acc.TempUnschedulableUntil.After(now) && service.IsAccountSchedulingThresholdReason(acc.TempUnschedulableReason) {
+			acc.TempUnschedulableUntil = nil
+			acc.TempUnschedulableReason = ""
+			ids = append(ids, id)
+		}
+	}
+	return ids, nil
+}
+
 func (r *dppsAPISeatRepo) GetUsageWindow(_ context.Context, accountID int64, since, until time.Time) ([]service.DppsUsageItem, error) {
 	r.st.mu.Lock()
 	defer r.st.mu.Unlock()
@@ -1410,7 +1473,7 @@ func TestSeatAPI_NeverReturnsCredentials(t *testing.T) {
 		"id": {}, "name": {}, "status": {}, "schedulable": {}, "groups": {},
 		"used_percent_5h": {}, "reset_at_5h": {}, "used_percent_7d": {}, "reset_at_7d": {},
 		"created_at": {}, "last_error_class": {}, "subscription_expires_at": {},
-		"paused_until": {}, "scheduling_threshold": {},
+		"paused_until": {}, "scheduling_threshold": {}, "auto_pause": {},
 	}
 	var listEnv struct {
 		Code int `json:"code"`
@@ -2029,4 +2092,74 @@ func TestSeatAPI_SchedulingThresholdRoute(t *testing.T) {
 		require.Equal(t, "dpps.seats.threshold.update", row.Action)
 		require.Equal(t, "dpps_seat_api", row.ActorRole)
 	}
+}
+
+func TestSeatAPI_AutoPauseRoutesAndAudit(t *testing.T) {
+	st := newDppsAPIState()
+	future := time.Now().UTC().Add(3 * time.Hour).Truncate(time.Second)
+	st.accounts[42] = &service.Account{
+		ID: 42, Name: "acc42@example.com", Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth,
+		Status: service.StatusActive, Schedulable: true, CreatedAt: time.Now().UTC(),
+		Credentials: map[string]any{"access_token": "SENTINEL_TOKEN"},
+		Extra: map[string]any{
+			"codex_5h_used_percent":  92.0,
+			"codex_5h_reset_at":      future.Format(time.RFC3339),
+			"codex_7d_used_percent":  90.0,
+			"codex_7d_reset_at":      future.Add(24 * time.Hour).Format(time.RFC3339),
+			"codex_usage_updated_at": time.Now().UTC().Format(time.RFC3339),
+		},
+	}
+	settingRepo := newDppsAPISettingRepo()
+	auditSpy := &dppsAPIAuditSpy{}
+	opsSvc := service.NewOpsService(nil, settingRepo, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+	r, seatSvc, _ := newDppsSeatTestRouter(st, settingRepo, auditSpy, nil, middleware.DppsSeatRateLimitConfig{})
+	seatSvc.SetAutoPauseDeps(opsSvc, settingRepo, nil, nil)
+
+	hdr := map[string]string{service.DppsSeatTokenHeader: seedSeatTokenInRepo(t, settingRepo)}
+
+	// 1. Auth required.
+	require.Equal(t, http.StatusUnauthorized, doSeatJSONReq(r, http.MethodGet, "/api/v1/dpps/auto-pause/defaults", "", nil, "127.0.0.1:1001").Code)
+	require.Equal(t, http.StatusUnauthorized, doSeatJSONReq(r, http.MethodPut, "/api/v1/dpps/seats/42/auto-pause", `{"window_7d":{"mode":"off"}}`, nil, "127.0.0.1:1001").Code)
+
+	// 2. PUT defaults: 5h=90, 7d=null.
+	wDef := doSeatJSONReq(r, http.MethodPut, "/api/v1/dpps/auto-pause/defaults", `{"default_threshold_5h_percent":90,"default_threshold_7d_percent":null}`, hdr, "127.0.0.1:1001")
+	require.Equal(t, http.StatusOK, wDef.Code, wDef.Body.String())
+	require.Contains(t, wDef.Body.String(), `"default_threshold_5h_percent":90`)
+	require.Contains(t, wDef.Body.String(), `"default_threshold_7d_percent":null`)
+
+	// GET defaults reads back the same.
+	wGetDef := doSeatJSONReq(r, http.MethodGet, "/api/v1/dpps/auto-pause/defaults", "", hdr, "127.0.0.1:1001")
+	require.Equal(t, http.StatusOK, wGetDef.Code, wGetDef.Body.String())
+	require.Contains(t, wGetDef.Body.String(), `"default_threshold_5h_percent":90`)
+
+	// Bad defaults rejected.
+	for _, bad := range []string{`{}`, `{"default_threshold_5h_percent":0,"default_threshold_7d_percent":null}`, `{"default_threshold_5h_percent":100,"default_threshold_7d_percent":null}`, `{"default_threshold_5h_percent":90}`} {
+		require.Equal(t, http.StatusBadRequest, doSeatJSONReq(r, http.MethodPut, "/api/v1/dpps/auto-pause/defaults", bad, hdr, "127.0.0.1:1001").Code, bad)
+	}
+
+	// 3. GET seat shows 5h paused (92 >= 90) and 7d NOT paused (default off).
+	wSeat := doSeatJSONReq(r, http.MethodGet, "/api/v1/dpps/seats/42", "", hdr, "127.0.0.1:1001")
+	require.Equal(t, http.StatusOK, wSeat.Code, wSeat.Body.String())
+	require.Contains(t, wSeat.Body.String(), `"window_5h":{"mode":"inherit","threshold_percent":null,"effective_percent":90,"paused":true`)
+	require.Contains(t, wSeat.Body.String(), `"window_7d":{"mode":"inherit","threshold_percent":null,"effective_percent":null,"paused":false`)
+
+	// 4. PUT /seats/42/auto-pause turns 5h off -> unpaused immediately!
+	wPut := doSeatJSONReq(r, http.MethodPut, "/api/v1/dpps/seats/42/auto-pause", `{"window_5h":{"mode":"off"}}`, hdr, "127.0.0.1:1001")
+	require.Equal(t, http.StatusOK, wPut.Code, wPut.Body.String())
+	require.Contains(t, wPut.Body.String(), `"paused_until":null`)
+	require.NotContains(t, wPut.Body.String(), "SENTINEL_TOKEN")
+
+	// Bad patches rejected.
+	for _, bad := range []string{`{}`, `{"window_5h":{"mode":"custom"}}`, `{"window_5h":{"mode":"custom","threshold_percent":100}}`, `{"window_5h":{"mode":"off","threshold_percent":90}}`, `{"window_5h":{"mode":"bad"}}`} {
+		require.Equal(t, http.StatusBadRequest, doSeatJSONReq(r, http.MethodPut, "/api/v1/dpps/seats/42/auto-pause", bad, hdr, "127.0.0.1:1001").Code, bad)
+	}
+	require.Equal(t, http.StatusNotFound, doSeatJSONReq(r, http.MethodPut, "/api/v1/dpps/seats/999/auto-pause", `{"window_5h":{"mode":"off"}}`, hdr, "127.0.0.1:1001").Code)
+
+	// Audit rows recorded with dedicated actions.
+	actions := map[string]int{}
+	for _, row := range auditSpy.snapshot() {
+		actions[row.Action]++
+	}
+	require.GreaterOrEqual(t, actions["dpps.auto_pause.defaults.update"], 1)
+	require.GreaterOrEqual(t, actions["dpps.seats.auto_pause.update"], 1)
 }

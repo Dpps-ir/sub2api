@@ -22,8 +22,10 @@ type dppsSeatTestRepo struct {
 	getGroupFn     func(ctx context.Context, name string) (*Group, error)
 	setGroupsFn    func(ctx context.Context, accountID int64, groupNames []string, validateGroup func(*Group) error) (*DppsSetSeatGroupsResult, error)
 	getUsageFn     func(ctx context.Context, accountID int64, since, until time.Time) ([]DppsUsageItem, error)
-	setCallCount   int
-	thresholdCalls []dppsThresholdCall
+	setCallCount      int
+	thresholdCalls    []dppsThresholdCall
+	setAutoPauseFn    func(ctx context.Context, accountID int64, patch DppsSeatAutoPausePatch) (*Account, bool, error)
+	clearLegacyFn     func(ctx context.Context) ([]int64, error)
 }
 
 func (r *dppsSeatTestRepo) ListOpenAIOAuthSeats(ctx context.Context) ([]Account, error) {
@@ -46,6 +48,20 @@ func (r *dppsSeatTestRepo) SetAccountDppsGroups(ctx context.Context, accountID i
 func (r *dppsSeatTestRepo) SetAccountSchedulingThreshold(_ context.Context, accountID int64, threshold *int) error {
 	r.thresholdCalls = append(r.thresholdCalls, dppsThresholdCall{accountID: accountID, threshold: threshold})
 	return nil
+}
+
+func (r *dppsSeatTestRepo) SetAccountAutoPause(ctx context.Context, accountID int64, patch DppsSeatAutoPausePatch) (*Account, bool, error) {
+	if r.setAutoPauseFn != nil {
+		return r.setAutoPauseFn(ctx, accountID, patch)
+	}
+	return nil, false, ErrDppsSeatNotFound
+}
+
+func (r *dppsSeatTestRepo) ClearLegacyThresholdPauses(ctx context.Context) ([]int64, error) {
+	if r.clearLegacyFn != nil {
+		return r.clearLegacyFn(ctx)
+	}
+	return nil, nil
 }
 
 type dppsThresholdCall struct {
@@ -360,7 +376,7 @@ func TestDppsSeatService_ListAndGetSeatsAllowlistAndNormalization(t *testing.T) 
 	allowedKeys := map[string]struct{}{
 		"id": {}, "name": {}, "status": {}, "schedulable": {}, "groups": {},
 		"used_percent_5h": {}, "reset_at_5h": {}, "used_percent_7d": {}, "reset_at_7d": {},
-		"created_at": {}, "last_error_class": {}, "subscription_expires_at": {}, "paused_until": {}, "scheduling_threshold": {},
+		"created_at": {}, "last_error_class": {}, "subscription_expires_at": {}, "paused_until": {}, "scheduling_threshold": {}, "auto_pause": {},
 	}
 	for _, item := range decoded {
 		for k := range item {

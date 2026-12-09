@@ -60,8 +60,122 @@ type DppsSeatDTO struct {
 	CreatedAt             time.Time             `json:"created_at"`
 	LastErrorClass        string                `json:"last_error_class"`
 	SubscriptionExpiresAt *time.Time            `json:"subscription_expires_at,omitempty"`
-	PausedUntil           *time.Time            `json:"paused_until"`
-	SchedulingThreshold   *int                  `json:"scheduling_threshold"`
+	PausedUntil           *time.Time              `json:"paused_until"`
+	SchedulingThreshold   *int                    `json:"scheduling_threshold"`
+	AutoPause             *DppsSeatAutoPauseDTO   `json:"auto_pause,omitempty"`
+}
+
+// DppsSeatWindowAutoPauseDTO is the per-window auto-pause projection inside DppsSeatDTO.
+type DppsSeatWindowAutoPauseDTO struct {
+	Mode             string     `json:"mode"`
+	ThresholdPercent *int       `json:"threshold_percent"`
+	EffectivePercent *int       `json:"effective_percent"`
+	Paused           bool       `json:"paused"`
+	PausedUntil      *time.Time `json:"paused_until"`
+}
+
+// DppsSeatAutoPauseDTO holds independent 5h and weekly auto-pause state for a seat.
+type DppsSeatAutoPauseDTO struct {
+	Window5h DppsSeatWindowAutoPauseDTO `json:"window_5h"`
+	Window7d DppsSeatWindowAutoPauseDTO `json:"window_7d"`
+}
+
+// DppsAutoPauseDefaultsRequest is the strict JSON payload for PUT /api/v1/dpps/auto-pause/defaults.
+type DppsAutoPauseDefaultsRequest struct {
+	DefaultThreshold5hPercent json.RawMessage `json:"default_threshold_5h_percent"`
+	DefaultThreshold7dPercent json.RawMessage `json:"default_threshold_7d_percent"`
+}
+
+// DppsAutoPauseDefaultsDTO is the response data for GET/PUT /api/v1/dpps/auto-pause/defaults.
+type DppsAutoPauseDefaultsDTO struct {
+	DefaultThreshold5hPercent *int `json:"default_threshold_5h_percent"`
+	DefaultThreshold7dPercent *int `json:"default_threshold_7d_percent"`
+}
+
+// DppsWindowAutoPausePatchRequest is one window's patch inside PUT /api/v1/dpps/seats/:id/auto-pause.
+type DppsWindowAutoPausePatchRequest struct {
+	Mode             *string         `json:"mode"`
+	ThresholdPercent json.RawMessage `json:"threshold_percent"`
+}
+
+// DppsSetSeatAutoPauseRequest is the strict JSON payload for PUT /api/v1/dpps/seats/:id/auto-pause.
+type DppsSetSeatAutoPauseRequest struct {
+	Window5h *DppsWindowAutoPausePatchRequest `json:"window_5h"`
+	Window7d *DppsWindowAutoPausePatchRequest `json:"window_7d"`
+}
+
+// DppsSetSeatAutoPauseResponseDTO is the response data for PUT /api/v1/dpps/seats/:id/auto-pause.
+type DppsSetSeatAutoPauseResponseDTO struct {
+	ID          int64                `json:"id"`
+	AutoPause   DppsSeatAutoPauseDTO `json:"auto_pause"`
+	PausedUntil *time.Time           `json:"paused_until"`
+}
+
+// dppsParseOptionalPercent99 parses a required JSON value that is either null or a whole integer 1..99.
+func dppsParseOptionalPercent99(raw json.RawMessage) (*int, bool) {
+	text := string(bytes.TrimSpace(raw))
+	if text == "" {
+		return nil, false
+	}
+	if text == "null" {
+		return nil, true
+	}
+	for i := 0; i < len(text); i++ {
+		if text[i] < '0' || text[i] > '9' {
+			return nil, false
+		}
+	}
+	v, err := strconv.Atoi(text)
+	if err != nil || v < 1 || v > 99 {
+		return nil, false
+	}
+	return &v, true
+}
+
+func dppsParseWindowAutoPausePatch(req *DppsWindowAutoPausePatchRequest) (*service.DppsWindowAutoPausePatch, bool) {
+	if req == nil {
+		return nil, true
+	}
+	if req.Mode == nil {
+		return nil, false
+	}
+	mode := *req.Mode
+	trimmed := bytes.TrimSpace(req.ThresholdPercent)
+	var thr *int
+	if len(trimmed) > 0 {
+		v, ok := dppsParseOptionalPercent99(trimmed)
+		if !ok {
+			return nil, false
+		}
+		thr = v
+	}
+	patch := &service.DppsWindowAutoPausePatch{Mode: mode, ThresholdPercent: thr}
+	if err := service.ValidateDppsWindowAutoPausePatch(patch); err != nil {
+		return nil, false
+	}
+	return patch, true
+}
+
+func dppsSeatAutoPauseFromService(ap *service.DppsSeatAutoPause) *DppsSeatAutoPauseDTO {
+	if ap == nil {
+		return nil
+	}
+	return &DppsSeatAutoPauseDTO{
+		Window5h: DppsSeatWindowAutoPauseDTO{
+			Mode:             ap.Window5h.Mode,
+			ThresholdPercent: ap.Window5h.ThresholdPercent,
+			EffectivePercent: ap.Window5h.EffectivePercent,
+			Paused:           ap.Window5h.Paused,
+			PausedUntil:      dppsNormalizeUTCTimePtr(ap.Window5h.PausedUntil),
+		},
+		Window7d: DppsSeatWindowAutoPauseDTO{
+			Mode:             ap.Window7d.Mode,
+			ThresholdPercent: ap.Window7d.ThresholdPercent,
+			EffectivePercent: ap.Window7d.EffectivePercent,
+			Paused:           ap.Window7d.Paused,
+			PausedUntil:      dppsNormalizeUTCTimePtr(ap.Window7d.PausedUntil),
+		},
+	}
 }
 
 // DppsSetSeatThresholdRequest is the strict JSON payload for PUT /api/v1/dpps/seats/:id/scheduling-threshold.
@@ -293,6 +407,7 @@ func dppsSeatFromService(s service.DppsSeat) DppsSeatDTO {
 		SubscriptionExpiresAt: dppsNormalizeUTCTimePtr(s.SubscriptionExpiresAt),
 		PausedUntil:           dppsNormalizeUTCTimePtr(s.PausedUntil),
 		SchedulingThreshold:   s.SchedulingThreshold,
+		AutoPause:             dppsSeatAutoPauseFromService(s.AutoPause),
 	}
 }
 

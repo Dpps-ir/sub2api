@@ -350,7 +350,7 @@ func initializeApplication(buildInfo handler.BuildInfo) (*Application, error) {
 	dppsSeatRepository := repository.NewDppsSeatRepository(client, db, schedulerCache)
 	dppsSeatService := service.NewDppsSeatService(dppsSeatRepository, adminGroupRepository, apiKeyRepository, userRepository, apiKeyAuthCacheInvalidator)
 	dppsSeatTokenService := service.NewDppsSeatTokenService(settingRepository)
-	dppsSeatRuntime := dpps.ProvideDppsSeatRuntime(settingRepository, auditLogRepository, dppsSeatService, dppsSeatTokenService)
+	dppsSeatRuntime := dpps.ProvideDppsSeatRuntime(settingRepository, auditLogRepository, opsService, settingService, rateLimitService, dppsSeatService, dppsSeatTokenService)
 	dppsEventsService := dpps.ProvideEventsService(settingRepository, dppsEventOutboxRepository, secretEncryptor, backupService, accountRepository, groupRepository, gatewayService, userRepository, pricingService, leaderLockCache, db, serviceBuildInfo, gatewayHandler, dppsSeatRuntime)
 	opsCleanupService := service.ProvideOpsCleanupService(opsRepository, db, redisClient, configConfig, channelMonitorService, settingRepository, opsService)
 	opsScheduledReportService := service.ProvideOpsScheduledReportService(opsService, userService, emailService, redisClient, configConfig)

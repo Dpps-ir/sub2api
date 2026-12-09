@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"sort"
 	"strings"
 	"time"
@@ -68,7 +69,8 @@ func (r *dppsSeatRepository) ListOpenAIOAuthSeats(ctx context.Context) ([]servic
 			COALESCE(error_message, ''),
 			COALESCE((credentials -> 'subscription_expires_at')::text, ''),
 			COALESCE((credentials -> 'account_scheduling_threshold')::text, ''),
-			temp_unschedulable_until
+			temp_unschedulable_until,
+			COALESCE(temp_unschedulable_reason, '')
 		FROM accounts
 		WHERE platform = $1
 		  AND type = $2
@@ -119,7 +121,8 @@ func (r *dppsSeatRepository) GetOpenAIOAuthSeatByID(ctx context.Context, account
 			COALESCE(error_message, ''),
 			COALESCE((credentials -> 'subscription_expires_at')::text, ''),
 			COALESCE((credentials -> 'account_scheduling_threshold')::text, ''),
-			temp_unschedulable_until
+			temp_unschedulable_until,
+			COALESCE(temp_unschedulable_reason, '')
 		FROM accounts
 		WHERE id = $1
 		  AND platform = $2
@@ -507,6 +510,201 @@ func (r *dppsSeatRepository) SetAccountSchedulingThreshold(ctx context.Context, 
 	return nil
 }
 
+// SetAccountAutoPause updates only the requested auto_pause_{5h,7d}_{disabled,threshold} keys inside accounts.extra
+// on an OpenAI OAuth account, touching no credential key and no unrelated extra key. If the account carries an active
+// legacy account_scheduling_threshold temp_unschedulable lock, it is cleared in the same transaction.
+func (r *dppsSeatRepository) SetAccountAutoPause(ctx context.Context, accountID int64, patch service.DppsSeatAutoPausePatch) (*service.Account, bool, error) {
+	if r == nil {
+		return nil, false, errors.New("dpps seat repository is not initialized")
+	}
+	var (
+		tx   *dbent.Tx
+		exec sqlExecutor
+	)
+	if r.client != nil {
+		var txErr error
+		tx, txErr = r.client.Tx(ctx)
+		if txErr != nil && !errors.Is(txErr, dbent.ErrTxStarted) {
+			return nil, false, txErr
+		}
+		if txErr == nil {
+			defer func() { _ = tx.Rollback() }()
+			exec = tx.Client()
+		} else {
+			exec = r.client
+		}
+	} else {
+		exec = r.executor(ctx)
+	}
+	if exec == nil {
+		return nil, false, errors.New("dpps seat repository is not initialized")
+	}
+
+	var (
+		platform   string
+		accType    string
+		pausedAt   sql.NullTime
+		tempReason string
+	)
+	if err := scanSingleRow(ctx, exec, `
+		SELECT platform, type, temp_unschedulable_until, COALESCE(temp_unschedulable_reason, '')
+		FROM accounts
+		WHERE id = $1 AND deleted_at IS NULL
+		FOR UPDATE
+	`, []any{accountID}, &platform, &accType, &pausedAt, &tempReason); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, false, service.ErrDppsSeatNotFound
+		}
+		return nil, false, err
+	}
+	if platform != service.PlatformOpenAI || accType != service.AccountTypeOAuth {
+		return nil, false, service.ErrDppsSeatNotFound
+	}
+
+	extraExpr := "COALESCE(extra, '{}'::jsonb)"
+	args := []any{accountID}
+	applyWindow := func(window string, wp *service.DppsWindowAutoPausePatch) {
+		if wp == nil {
+			return
+		}
+		disabledKey := "auto_pause_" + window + "_disabled"
+		thresholdKey := "auto_pause_" + window + "_threshold"
+		switch wp.Mode {
+		case service.DppsAutoPauseModeInherit:
+			extraExpr = fmt.Sprintf("((%s) - '%s' - '%s')", extraExpr, disabledKey, thresholdKey)
+		case service.DppsAutoPauseModeOff:
+			extraExpr = fmt.Sprintf("jsonb_set(((%s) - '%s'), '{%s}', 'true'::jsonb, true)", extraExpr, thresholdKey, disabledKey)
+		case service.DppsAutoPauseModeCustom:
+			ratio := float64(*wp.ThresholdPercent) / 100.0
+			args = append(args, ratio)
+			placeholder := fmt.Sprintf("$%d::double precision", len(args))
+			extraExpr = fmt.Sprintf("jsonb_set(((%s) - '%s'), '{%s}', to_jsonb(%s), true)", extraExpr, disabledKey, thresholdKey, placeholder)
+		}
+	}
+	applyWindow("5h", patch.Window5h)
+	applyWindow("7d", patch.Window7d)
+
+	clearedLegacy := pausedAt.Valid && pausedAt.Time.After(time.Now().UTC()) && service.IsAccountSchedulingThresholdReason(tempReason)
+	setClause := "extra = " + extraExpr + ", updated_at = NOW()"
+	if clearedLegacy {
+		setClause += ", temp_unschedulable_until = NULL, temp_unschedulable_reason = NULL"
+	}
+
+	if _, err := exec.ExecContext(ctx, "UPDATE accounts SET "+setClause+" WHERE id = $1", args...); err != nil {
+		return nil, false, err
+	}
+
+	if err := enqueueSchedulerOutbox(ctx, exec, service.SchedulerOutboxEventAccountChanged, &accountID, nil, nil); err != nil {
+		return nil, false, err
+	}
+	if tx != nil {
+		if err := tx.Commit(); err != nil {
+			return nil, false, err
+		}
+	}
+	if r.client != nil && r.schedulerCache != nil {
+		newAccountRepositoryWithSQL(r.client, r.sql, r.schedulerCache).syncSchedulerAccountSnapshot(ctx, accountID)
+	}
+	updated, err := r.GetOpenAIOAuthSeatByID(ctx, accountID)
+	if err != nil {
+		return nil, clearedLegacy, err
+	}
+	return updated, clearedLegacy, nil
+}
+
+// ClearLegacyThresholdPauses clears temp_unschedulable_until on active OpenAI OAuth accounts whose pause reason was
+// written by the legacy single-threshold account_scheduling_threshold engine, leaving all other pauses intact.
+func (r *dppsSeatRepository) ClearLegacyThresholdPauses(ctx context.Context) ([]int64, error) {
+	if r == nil {
+		return nil, errors.New("dpps seat repository is not initialized")
+	}
+	var (
+		tx   *dbent.Tx
+		exec sqlExecutor
+	)
+	if r.client != nil {
+		var txErr error
+		tx, txErr = r.client.Tx(ctx)
+		if txErr != nil && !errors.Is(txErr, dbent.ErrTxStarted) {
+			return nil, txErr
+		}
+		if txErr == nil {
+			defer func() { _ = tx.Rollback() }()
+			exec = tx.Client()
+		} else {
+			exec = r.client
+		}
+	} else {
+		exec = r.executor(ctx)
+	}
+	if exec == nil {
+		return nil, errors.New("dpps seat repository is not initialized")
+	}
+
+	rows, err := exec.QueryContext(ctx, `
+		SELECT id, COALESCE(temp_unschedulable_reason, '')
+		FROM accounts
+		WHERE platform = $1
+		  AND type = $2
+		  AND deleted_at IS NULL
+		  AND temp_unschedulable_until IS NOT NULL
+		  AND temp_unschedulable_until > NOW()
+		FOR UPDATE
+	`, service.PlatformOpenAI, service.AccountTypeOAuth)
+	if err != nil {
+		return nil, err
+	}
+	clearedIDs := make([]int64, 0)
+	for rows.Next() {
+		var id int64
+		var reason string
+		if scanErr := rows.Scan(&id, &reason); scanErr != nil {
+			_ = rows.Close()
+			return nil, scanErr
+		}
+		if service.IsAccountSchedulingThresholdReason(reason) {
+			clearedIDs = append(clearedIDs, id)
+		}
+	}
+	if closeErr := rows.Close(); closeErr != nil {
+		return nil, closeErr
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if len(clearedIDs) == 0 {
+		return clearedIDs, nil
+	}
+
+	if _, err := exec.ExecContext(ctx, `
+		UPDATE accounts
+		SET temp_unschedulable_until = NULL,
+		    temp_unschedulable_reason = NULL,
+		    updated_at = NOW()
+		WHERE id = ANY($1)
+	`, pq.Array(clearedIDs)); err != nil {
+		return nil, err
+	}
+	for _, id := range clearedIDs {
+		accID := id
+		if err := enqueueSchedulerOutbox(ctx, exec, service.SchedulerOutboxEventAccountChanged, &accID, nil, nil); err != nil {
+			return nil, err
+		}
+	}
+	if tx != nil {
+		if err := tx.Commit(); err != nil {
+			return nil, err
+		}
+	}
+	if r.client != nil && r.schedulerCache != nil {
+		accRepo := newAccountRepositoryWithSQL(r.client, r.sql, r.schedulerCache)
+		for _, id := range clearedIDs {
+			accRepo.syncSchedulerAccountSnapshot(ctx, id)
+		}
+	}
+	return clearedIDs, nil
+}
+
 func (r *dppsSeatRepository) GetUsageWindow(ctx context.Context, accountID int64, since, until time.Time) ([]service.DppsUsageItem, error) {
 	exec := r.executor(ctx)
 	if exec == nil {
@@ -564,11 +762,12 @@ func (r *dppsSeatRepository) GetUsageWindow(ctx context.Context, accountID int64
 
 func dppsScanSeatAccountRow(rows *sql.Rows) (service.Account, error) {
 	var (
-		acc       service.Account
-		extraRaw  string
-		subExpRaw string
-		thrRaw    string
-		pausedAt  sql.NullTime
+		acc        service.Account
+		extraRaw   string
+		subExpRaw  string
+		thrRaw     string
+		pausedAt   sql.NullTime
+		tempReason string
 	)
 	if err := rows.Scan(
 		&acc.ID,
@@ -583,9 +782,11 @@ func dppsScanSeatAccountRow(rows *sql.Rows) (service.Account, error) {
 		&subExpRaw,
 		&thrRaw,
 		&pausedAt,
+		&tempReason,
 	); err != nil {
 		return service.Account{}, err
 	}
+	acc.TempUnschedulableReason = tempReason
 
 	extraTrimmed := strings.TrimSpace(extraRaw)
 	if extraTrimmed != "" && extraTrimmed != "null" && extraTrimmed != "{}" {

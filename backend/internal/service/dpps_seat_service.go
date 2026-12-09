@@ -60,11 +60,14 @@ type DppsSeat struct {
 	CreatedAt             time.Time          `json:"created_at"`
 	LastErrorClass        string             `json:"last_error_class"`
 	SubscriptionExpiresAt *time.Time         `json:"subscription_expires_at,omitempty"`
-	// PausedUntil is temp_unschedulable_until while it lies in the future (the core's auto-pause, D-306), else nil.
+	// PausedUntil is the effective auto-pause end while it lies in the future (live per-window quota pause or
+	// legacy temp_unschedulable_until), else nil.
 	PausedUntil *time.Time `json:"paused_until"`
-	// SchedulingThreshold is credentials.account_scheduling_threshold (the per-account pause override, D-312), nil when
-	// the account follows the platform setting.
+	// SchedulingThreshold is credentials.account_scheduling_threshold (the legacy per-account pause override, D-312),
+	// nil when absent.
 	SchedulingThreshold *int `json:"scheduling_threshold"`
+	// AutoPause reports independent 5-hour and weekly OpenAI quota auto-pause configuration and live pause state.
+	AutoPause *DppsSeatAutoPause `json:"auto_pause,omitempty"`
 }
 
 // DppsSetSeatThresholdResult is returned by PUT /api/v1/dpps/seats/:id/scheduling-threshold.
@@ -133,6 +136,8 @@ type DppsSeatRepository interface {
 	GetActiveGroupByName(ctx context.Context, name string) (*Group, error)
 	SetAccountDppsGroups(ctx context.Context, accountID int64, groupNames []string, validateGroup func(*Group) error) (*DppsSetSeatGroupsResult, error)
 	SetAccountSchedulingThreshold(ctx context.Context, accountID int64, threshold *int) error
+	SetAccountAutoPause(ctx context.Context, accountID int64, patch DppsSeatAutoPausePatch) (*Account, bool, error)
+	ClearLegacyThresholdPauses(ctx context.Context) ([]int64, error)
 	GetUsageWindow(ctx context.Context, accountID int64, since, until time.Time) ([]DppsUsageItem, error)
 }
 
@@ -148,13 +153,17 @@ func DppsSeatInstance() *DppsSeatService {
 	return dppsGlobalSeatService.Load()
 }
 
-// DppsSeatService implements the 7 Seat API operations defined in docs/contracts/seat-api.md.
+// DppsSeatService implements the Seat API operations defined in docs/contracts/seat-api.md.
 type DppsSeatService struct {
 	seatRepo             DppsSeatRepository
 	groupRepo            AdminGroupRepository
 	apiKeyRepo           APIKeyRepository
 	userRepo             UserRepository
 	authCacheInvalidator APIKeyAuthCacheInvalidator
+	opsSettings          dppsOpsAdvancedSettingsStore
+	settingRepo          SettingRepository
+	quotaDefaultsReader  dppsOpenAIQuotaDefaultsReader
+	tempUnschedClearer   dppsTempUnschedClearer
 	now                  func() time.Time
 }
 
@@ -202,7 +211,7 @@ func DppsValidateGroupInvariants(group *Group) error {
 	return nil
 }
 
-// ListSeats returns all non-deleted OpenAI OAuth accounts using the strict 11-field allowlist.
+// ListSeats returns all non-deleted OpenAI OAuth accounts using the strict credential-free allowlist.
 func (s *DppsSeatService) ListSeats(ctx context.Context) ([]DppsSeat, error) {
 	if s == nil || s.seatRepo == nil {
 		return nil, infraerrors.ServiceUnavailable("SEAT_SERVICE_UNAVAILABLE", "seat service unavailable")
@@ -212,18 +221,19 @@ func (s *DppsSeatService) ListSeats(ctx context.Context) ([]DppsSeat, error) {
 		return nil, err
 	}
 	now := s.currentTime()
+	defaults := s.currentQuotaAutoPauseSettings(ctx)
 	out := make([]DppsSeat, 0, len(accounts))
 	for i := range accounts {
 		acc := &accounts[i]
 		if acc.Platform != PlatformOpenAI || acc.Type != AccountTypeOAuth {
 			continue
 		}
-		out = append(out, dppsAccountToSeat(acc, now))
+		out = append(out, dppsAccountToSeatWithDefaults(acc, defaults, now))
 	}
 	return out, nil
 }
 
-// GetSeat returns one non-deleted OpenAI OAuth account using the strict 11-field allowlist.
+// GetSeat returns one non-deleted OpenAI OAuth account using the strict credential-free allowlist.
 func (s *DppsSeatService) GetSeat(ctx context.Context, accountID int64) (*DppsSeat, error) {
 	if accountID <= 0 {
 		return nil, ErrDppsInvalidAccountID
@@ -238,7 +248,7 @@ func (s *DppsSeatService) GetSeat(ctx context.Context, accountID int64) (*DppsSe
 	if acc == nil || acc.Platform != PlatformOpenAI || acc.Type != AccountTypeOAuth {
 		return nil, ErrDppsSeatNotFound
 	}
-	seat := dppsAccountToSeat(acc, s.currentTime())
+	seat := dppsAccountToSeatWithDefaults(acc, s.currentQuotaAutoPauseSettings(ctx), s.currentTime())
 	return &seat, nil
 }
 
@@ -504,6 +514,10 @@ func dppsGroupToEnsureResult(group *Group, created bool) *DppsEnsureGroupResult 
 }
 
 func dppsAccountToSeat(acc *Account, now time.Time) DppsSeat {
+	return dppsAccountToSeatWithDefaults(acc, OpsOpenAIAccountQuotaAutoPauseSettings{}, now)
+}
+
+func dppsAccountToSeatWithDefaults(acc *Account, defaults OpsOpenAIAccountQuotaAutoPauseSettings, now time.Time) DppsSeat {
 	groups := dppsExtractSeatGroups(acc)
 
 	var used5h *float64
@@ -547,11 +561,7 @@ func dppsAccountToSeat(acc *Account, now time.Time) DppsSeat {
 		subscriptionExpiresAt = &expUTC
 	}
 
-	var pausedUntil *time.Time
-	if acc.TempUnschedulableUntil != nil && now.Before(*acc.TempUnschedulableUntil) {
-		pu := acc.TempUnschedulableUntil.UTC()
-		pausedUntil = &pu
-	}
+	autoPause, pausedUntil := dppsComputeSeatAutoPause(acc, defaults, now)
 	var schedulingThreshold *int
 	if v, ok := accountSchedulingThresholdOverride(acc); ok {
 		schedulingThreshold = &v
@@ -560,6 +570,7 @@ func dppsAccountToSeat(acc *Account, now time.Time) DppsSeat {
 	return DppsSeat{
 		PausedUntil:           pausedUntil,
 		SchedulingThreshold:   schedulingThreshold,
+		AutoPause:             &autoPause,
 		ID:                    acc.ID,
 		Name:                  acc.Name,
 		Status:                acc.Status,

@@ -20,6 +20,9 @@ type DppsSeatServicer interface {
 	GetSeat(ctx context.Context, accountID int64) (*service.DppsSeat, error)
 	SetSeatGroups(ctx context.Context, accountID int64, groupNames []string) (*service.DppsSetSeatGroupsResult, error)
 	SetSeatSchedulingThreshold(ctx context.Context, accountID int64, threshold *int) (*service.DppsSetSeatThresholdResult, error)
+	GetAutoPauseDefaults(ctx context.Context) (*service.DppsAutoPauseDefaults, error)
+	SetAutoPauseDefaults(ctx context.Context, req service.DppsAutoPauseDefaults) (*service.DppsAutoPauseDefaults, error)
+	SetSeatAutoPause(ctx context.Context, accountID int64, patch service.DppsSeatAutoPausePatch) (*service.DppsSetSeatAutoPauseResult, error)
 	EnsureGroup(ctx context.Context, name string) (*service.DppsEnsureGroupResult, error)
 	DeleteEmptyPlanGroup(ctx context.Context, groupID int64) (*service.DppsDeleteGroupResult, error)
 	BindKeyGroup(ctx context.Context, keyID, groupID int64) (*service.DppsBindKeyGroupResult, error)
@@ -168,6 +171,131 @@ func (h *DppsSeatHandler) SetSeatSchedulingThreshold(c *gin.Context) {
 	}
 	dppsSetAuditExtra(c, extra)
 	response.Success(c, DppsSetSeatThresholdResponseDTO{ID: res.ID, SchedulingThreshold: res.SchedulingThreshold})
+}
+
+// GetAutoPauseDefaults handles GET /api/v1/dpps/auto-pause/defaults.
+func (h *DppsSeatHandler) GetAutoPauseDefaults(c *gin.Context) {
+	svc := h.service(c)
+	if svc == nil {
+		return
+	}
+	res, err := svc.GetAutoPauseDefaults(c.Request.Context())
+	if err != nil {
+		dppsHandleServiceError(c, err)
+		return
+	}
+	if res == nil {
+		dppsWriteError(c, http.StatusInternalServerError, "internal server error", "INTERNAL_ERROR")
+		return
+	}
+	response.Success(c, DppsAutoPauseDefaultsDTO{
+		DefaultThreshold5hPercent: res.DefaultThreshold5hPercent,
+		DefaultThreshold7dPercent: res.DefaultThreshold7dPercent,
+	})
+}
+
+// SetAutoPauseDefaults handles PUT /api/v1/dpps/auto-pause/defaults.
+func (h *DppsSeatHandler) SetAutoPauseDefaults(c *gin.Context) {
+	var req DppsAutoPauseDefaultsRequest
+	if reason, msg := dppsDecodeStrictJSON(c, &req); reason != "" {
+		dppsWriteError(c, http.StatusBadRequest, msg, reason)
+		return
+	}
+	t5, ok5 := dppsParseOptionalPercent99(req.DefaultThreshold5hPercent)
+	if !ok5 {
+		dppsWriteError(c, http.StatusBadRequest, "default_threshold_5h_percent must be an integer 1..99 or null", "INVALID_REQUEST")
+		return
+	}
+	t7, ok7 := dppsParseOptionalPercent99(req.DefaultThreshold7dPercent)
+	if !ok7 {
+		dppsWriteError(c, http.StatusBadRequest, "default_threshold_7d_percent must be an integer 1..99 or null", "INVALID_REQUEST")
+		return
+	}
+	svc := h.service(c)
+	if svc == nil {
+		return
+	}
+	res, err := svc.SetAutoPauseDefaults(c.Request.Context(), service.DppsAutoPauseDefaults{
+		DefaultThreshold5hPercent: t5,
+		DefaultThreshold7dPercent: t7,
+	})
+	if err != nil {
+		dppsHandleServiceError(c, err)
+		return
+	}
+	if res == nil {
+		dppsWriteError(c, http.StatusInternalServerError, "internal server error", "INTERNAL_ERROR")
+		return
+	}
+	extra := map[string]any{"result": "ok"}
+	if res.DefaultThreshold5hPercent != nil {
+		extra["default_threshold_5h_percent"] = *res.DefaultThreshold5hPercent
+	}
+	if res.DefaultThreshold7dPercent != nil {
+		extra["default_threshold_7d_percent"] = *res.DefaultThreshold7dPercent
+	}
+	dppsSetAuditExtra(c, extra)
+	response.Success(c, DppsAutoPauseDefaultsDTO{
+		DefaultThreshold5hPercent: res.DefaultThreshold5hPercent,
+		DefaultThreshold7dPercent: res.DefaultThreshold7dPercent,
+	})
+}
+
+// SetSeatAutoPause handles PUT /api/v1/dpps/seats/:id/auto-pause.
+func (h *DppsSeatHandler) SetSeatAutoPause(c *gin.Context) {
+	accountID, ok := dppsParsePositiveInt64(c.Param("id"))
+	if !ok {
+		dppsWriteError(c, http.StatusBadRequest, "invalid account id", "INVALID_ACCOUNT_ID")
+		return
+	}
+	var req DppsSetSeatAutoPauseRequest
+	if reason, msg := dppsDecodeStrictJSON(c, &req); reason != "" {
+		dppsWriteError(c, http.StatusBadRequest, msg, reason)
+		return
+	}
+	if req.Window5h == nil && req.Window7d == nil {
+		dppsWriteError(c, http.StatusBadRequest, "at least one of window_5h or window_7d is required", "INVALID_REQUEST")
+		return
+	}
+	w5, ok5 := dppsParseWindowAutoPausePatch(req.Window5h)
+	if !ok5 {
+		dppsWriteError(c, http.StatusBadRequest, "invalid window_5h auto-pause patch", "INVALID_REQUEST")
+		return
+	}
+	w7, ok7 := dppsParseWindowAutoPausePatch(req.Window7d)
+	if !ok7 {
+		dppsWriteError(c, http.StatusBadRequest, "invalid window_7d auto-pause patch", "INVALID_REQUEST")
+		return
+	}
+	svc := h.service(c)
+	if svc == nil {
+		return
+	}
+	res, err := svc.SetSeatAutoPause(c.Request.Context(), accountID, service.DppsSeatAutoPausePatch{
+		Window5h: w5,
+		Window7d: w7,
+	})
+	if err != nil {
+		dppsHandleServiceError(c, err)
+		return
+	}
+	if res == nil {
+		dppsWriteError(c, http.StatusInternalServerError, "internal server error", "INTERNAL_ERROR")
+		return
+	}
+	extra := map[string]any{
+		"account_id":     res.ID,
+		"window_5h_mode": res.AutoPause.Window5h.Mode,
+		"window_7d_mode": res.AutoPause.Window7d.Mode,
+		"result":         "ok",
+	}
+	dppsSetAuditExtra(c, extra)
+	apDTO := dppsSeatAutoPauseFromService(&res.AutoPause)
+	response.Success(c, DppsSetSeatAutoPauseResponseDTO{
+		ID:          res.ID,
+		AutoPause:   *apDTO,
+		PausedUntil: dppsNormalizeUTCTimePtr(res.PausedUntil),
+	})
 }
 
 // EnsureGroup handles POST /api/v1/dpps/groups.

@@ -243,3 +243,122 @@ func TestDppsSeatRepo_SetSchedulingThresholdTouchesOnlyItsKey(t *testing.T) {
 		t.Fatalf("missing account: got %v, want ErrDppsSeatNotFound", err)
 	}
 }
+
+func TestDppsSeatRepo_SetAccountAutoPauseAndClearLegacyPauses(t *testing.T) {
+	ctx := context.Background()
+	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	repo := NewDppsSeatRepository(integrationEntClient, integrationDB, nil)
+
+	secrets := map[string]any{"access_token": "SENTINEL_ACCESS", "refresh_token": "SENTINEL_REFRESH"}
+	future := time.Now().UTC().Add(4 * time.Hour).Truncate(time.Second)
+	thresholdReason := service.BuildDetailedAccountSchedulingThresholdReason(service.AccountSchedulingThresholdReasonInput{
+		Platform: service.PlatformOpenAI, Window: "7d", ThresholdPercent: 90, UsedPercent: 90, Until: future, Now: time.Now().UTC(),
+	})
+	otherReason := service.BuildTempUnschedReasonPayload("oauth_refresh", "token refresh retry exhausted")
+
+	acc := mustCreateAccount(t, integrationEntClient, &service.Account{
+		Name:        "ap-" + suffix,
+		Platform:    service.PlatformOpenAI,
+		Type:        service.AccountTypeOAuth,
+		Credentials: secrets,
+		Extra:       map[string]any{"codex_5h_used_percent": 42, "keep_me": "untouched"},
+	})
+	accOtherPause := mustCreateAccount(t, integrationEntClient, &service.Account{
+		Name:        "ap-other-" + suffix,
+		Platform:    service.PlatformOpenAI,
+		Type:        service.AccountTypeOAuth,
+		Credentials: secrets,
+	})
+	_, err := integrationDB.ExecContext(ctx, `UPDATE accounts SET temp_unschedulable_until = $2, temp_unschedulable_reason = $3 WHERE id = $1`, acc.ID, future, thresholdReason)
+	if err != nil {
+		t.Fatalf("seed threshold pause: %v", err)
+	}
+	_, err = integrationDB.ExecContext(ctx, `UPDATE accounts SET temp_unschedulable_until = $2, temp_unschedulable_reason = $3 WHERE id = $1`, accOtherPause.ID, future, otherReason)
+	if err != nil {
+		t.Fatalf("seed non-threshold pause: %v", err)
+	}
+	t.Cleanup(func() {
+		_, _ = integrationDB.ExecContext(ctx, `DELETE FROM scheduler_outbox WHERE account_id IN ($1, $2)`, acc.ID, accOtherPause.ID)
+	})
+
+	// 1. Set 5h custom 95% and 7d off: touches only those keys, preserves secrets & keep_me, clears legacy threshold pause.
+	p95 := 95
+	updated, clearedLegacy, err := repo.SetAccountAutoPause(ctx, acc.ID, service.DppsSeatAutoPausePatch{
+		Window5h: &service.DppsWindowAutoPausePatch{Mode: service.DppsAutoPauseModeCustom, ThresholdPercent: &p95},
+		Window7d: &service.DppsWindowAutoPausePatch{Mode: service.DppsAutoPauseModeOff},
+	})
+	if err != nil {
+		t.Fatalf("SetAccountAutoPause: %v", err)
+	}
+	if !clearedLegacy {
+		t.Fatalf("expected legacy threshold pause to be cleared")
+	}
+	if updated.TempUnschedulableUntil != nil {
+		t.Fatalf("expected TempUnschedulableUntil nil after clear, got %v", updated.TempUnschedulableUntil)
+	}
+	if got := updated.Extra["keep_me"]; got != "untouched" {
+		t.Fatalf("unrelated extra key mutated: %v", got)
+	}
+	if got := updated.Extra["auto_pause_7d_disabled"]; got != true {
+		t.Fatalf("auto_pause_7d_disabled = %v, want true", got)
+	}
+	if _, has := updated.Extra["auto_pause_5h_disabled"]; has {
+		t.Fatalf("auto_pause_5h_disabled must be absent when custom")
+	}
+
+	// Verify credentials were NOT touched.
+	var credRaw string
+	if err := integrationDB.QueryRowContext(ctx, `SELECT credentials::text FROM accounts WHERE id = $1`, acc.ID).Scan(&credRaw); err != nil {
+		t.Fatalf("read credentials: %v", err)
+	}
+	var credMap map[string]any
+	if err := json.Unmarshal([]byte(credRaw), &credMap); err != nil {
+		t.Fatalf("decode credentials: %v", err)
+	}
+	if credMap["access_token"] != "SENTINEL_ACCESS" || credMap["refresh_token"] != "SENTINEL_REFRESH" {
+		t.Fatalf("credentials changed: %v", credMap)
+	}
+
+	// 2. Patch only 5h back to inherit: 7d stays off!
+	updated2, _, err := repo.SetAccountAutoPause(ctx, acc.ID, service.DppsSeatAutoPausePatch{
+		Window5h: &service.DppsWindowAutoPausePatch{Mode: service.DppsAutoPauseModeInherit},
+	})
+	if err != nil {
+		t.Fatalf("SetAccountAutoPause inherit 5h: %v", err)
+	}
+	if _, has := updated2.Extra["auto_pause_5h_threshold"]; has {
+		t.Fatalf("expected auto_pause_5h_threshold removed")
+	}
+	if got := updated2.Extra["auto_pause_7d_disabled"]; got != true {
+		t.Fatalf("omitted 7d window changed: %v", got)
+	}
+
+	// 3. Re-seed legacy threshold pause on acc, call ClearLegacyThresholdPauses: clears acc, preserves accOtherPause.
+	_, err = integrationDB.ExecContext(ctx, `UPDATE accounts SET temp_unschedulable_until = $2, temp_unschedulable_reason = $3 WHERE id = $1`, acc.ID, future, thresholdReason)
+	if err != nil {
+		t.Fatalf("re-seed threshold pause: %v", err)
+	}
+	clearedIDs, err := repo.ClearLegacyThresholdPauses(ctx)
+	if err != nil {
+		t.Fatalf("ClearLegacyThresholdPauses: %v", err)
+	}
+	foundAcc, foundOther := false, false
+	for _, id := range clearedIDs {
+		if id == acc.ID {
+			foundAcc = true
+		}
+		if id == accOtherPause.ID {
+			foundOther = true
+		}
+	}
+	if !foundAcc || foundOther {
+		t.Fatalf("clearedIDs=%v, want %d cleared and %d preserved", clearedIDs, acc.ID, accOtherPause.ID)
+	}
+	otherAfter, err := repo.GetOpenAIOAuthSeatByID(ctx, accOtherPause.ID)
+	if err != nil {
+		t.Fatalf("GetOpenAIOAuthSeatByID other: %v", err)
+	}
+	if otherAfter.TempUnschedulableUntil == nil {
+		t.Fatalf("non-threshold pause was erroneously cleared")
+	}
+}

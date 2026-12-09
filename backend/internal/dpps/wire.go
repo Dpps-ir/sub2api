@@ -33,9 +33,13 @@ var ProviderSet = wire.NewSet(
 func ProvideDppsSeatRuntime(
 	settingRepo service.SettingRepository,
 	auditRepo service.AuditLogRepository,
+	opsSvc *service.OpsService,
+	settingSvc *service.SettingService,
+	rateLimitSvc *service.RateLimitService,
 	seatSvc *service.DppsSeatService,
 	seatTokenSvc *service.DppsSeatTokenService,
 ) *DppsSeatRuntime {
+	seatSvc.SetAutoPauseDeps(opsSvc, settingRepo, settingSvc, rateLimitSvc)
 	service.SetDppsSeatMiddlewareRepos(settingRepo, auditRepo)
 	service.SetDppsSeatInstance(seatSvc)
 	service.SetDppsSeatTokenInstance(seatTokenSvc)
