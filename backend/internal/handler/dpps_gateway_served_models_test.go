@@ -1958,12 +1958,12 @@ func TestDppsPinnedOpenAIModelsHTTP_AmbiguousCaseFoldedKeysAndNilService(t *test
 			"api_key":                "cccc-ak-test-3333",
 			"base_url":               "https://custhdr.example/v1",
 			"custom_headers_enabled": true,
-			"custom_headers":         map[string]any{"X-Tenant-Auth": "Token " + hdrSecret, "Cookie": "sid=" + cookieSecret},
+			"custom_headers":         map[string]any{"X-Tenant-Auth": "Token " + hdrSecret, "Cookie": fmt.Sprintf(`sid="%s"`, cookieSecret)},
 		}
 		up := &codexModelsPinnedHTTPUpstream{
 			bodies: map[int64]string{
-				752: fmt.Sprintf(`{"object":"list","meta":%q,"data":[{"id":"gpt-6.3-safe","description":%q},{"id":%q},{"id":%q}]}`,
-					cookieSecret, "desc "+hdrSecret, hdrSecret, cookieSecret),
+				752: fmt.Sprintf(`{"object":"list","meta":%q,%q:%q,"data":[{"id":"gpt-6.3-safe","description":%q,%q:"leak","nested":{"ok":"clean"}},{"id":"gpt-6.3-dupnest","nested":{"note":%q,"note":"clean"}},{"id":%q},{"id":%q}]}`,
+					cookieSecret, hdrSecret, "val", "desc "+hdrSecret, hdrSecret, hdrSecret, hdrSecret, cookieSecret),
 			},
 		}
 		og := service.NewOpenAIGatewayService(

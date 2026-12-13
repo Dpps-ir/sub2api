@@ -182,7 +182,7 @@ func TestDppsFutureGPT6PlusEndToEndRoutingAndBilling(t *testing.T) {
 		require.Error(t, validateGPT61RawEffort([]byte(`{"model":"gpt-6-astra-minimal","reasoning":{"effort":"high"}}`), "gpt-7-nova"))
 		require.Error(t, validateGPT61RawEffort([]byte(`{"model":"gpt-6-astra-minimal","reasoning":{"effort":"high"}}`), "gpt-6-sol"))
 		require.Error(t, validateGPT61RawEffort([]byte(`{"model":"gpt-6.1-sol-none","reasoning":{"effort":"high"}}`), "gpt-7-nova"))
-		require.NoError(t, validateGPT61RawEffort([]byte(`{"model":"gpt-6.1-sol-none"}`), "gpt-6-sol"))
+		require.Error(t, validateGPT61RawEffort([]byte(`{"model":"gpt-6.1-sol-none"}`), "gpt-6-sol"))
 
 		for _, dupBody := range []string{
 			`{"model":"gpt-6.3-astra","reasoning":{"effort":"high","effort":"ultra"}}`,
@@ -369,13 +369,102 @@ func TestDppsServiceCatalogCache_Delayed304AndAsyncLiveFlag(t *testing.T) {
 	require.NoError(t, errV2)
 	require.True(t, liveV2)
 
-	// Unblock delayed 304: cache must retain v2 incomplete entry instead of overwriting with v1.
+	// Unblock delayed 304: must return live == false and cache must retain v2 incomplete entry.
 	close(release304)
+	err304Ch2 := make(chan bool, 1)
+	_ = err304Ch2
 	require.NoError(t, <-err304Ch)
 	got, state := c.get(key, time.Now())
 	require.Equal(t, dppsCatalogCacheFresh, state)
 	require.False(t, got.complete)
 	require.Equal(t, string(v2Body), string(got.resp.Body))
+
+	// Delayed 304 must return live == false cleanly when v2 superseded it.
+	c2 := &dppsServiceCatalogCache{entries: make(map[string]dppsCatalogEntry)}
+	c2.set(key, dppsCatalogEntry{
+		resp:         &OpenAIModelsResponse{Body: []byte(`{"models":[{"slug":"gpt-6.3-v1"}]}`), ETag: `"v1"`},
+		upstreamETag: `"up-v1"`,
+		complete:     true,
+	}, time.Now())
+	ent304b := make(chan struct{})
+	rel304b := make(chan struct{})
+	res304Ch := make(chan bool, 1)
+	go func() {
+		_, live, err := c2.refreshLive(context.Background(), key, func(context.Context, string) (*dppsCatalogEntry, error) {
+			close(ent304b)
+			<-rel304b
+			return &dppsCatalogEntry{resp: &OpenAIModelsResponse{NotModified: true}}, nil
+		})
+		require.NoError(t, err)
+		res304Ch <- live
+	}()
+	<-ent304b
+	_, liveNew, errNew := c2.refreshLive(context.Background(), key, func(context.Context, string) (*dppsCatalogEntry, error) {
+		return &dppsCatalogEntry{resp: &OpenAIModelsResponse{Body: v2Body, ETag: `"v2"`}, upstreamETag: `"up-v2"`, complete: false}, nil
+	})
+	require.NoError(t, errNew)
+	require.True(t, liveNew)
+	close(rel304b)
+	require.False(t, <-res304Ch)
+
+	// Evicted v2 + delayed 304 for v1 must NOT reinstall v1 and must return live == false.
+	c2.mu.Lock()
+	delete(c2.entries, key)
+	c2.mu.Unlock()
+	ent304Ev := make(chan struct{})
+	rel304Ev := make(chan struct{})
+	res304Ev := make(chan bool, 1)
+	c2.set(key, dppsCatalogEntry{
+		resp:         &OpenAIModelsResponse{Body: []byte(`{"models":[{"slug":"gpt-6.3-v1"}]}`), ETag: `"v1"`},
+		upstreamETag: `"up-v1"`,
+		complete:     true,
+	}, time.Now())
+	go func() {
+		_, live, err := c2.refreshLive(context.Background(), key, func(context.Context, string) (*dppsCatalogEntry, error) {
+			close(ent304Ev)
+			<-rel304Ev
+			return &dppsCatalogEntry{resp: &OpenAIModelsResponse{NotModified: true}}, nil
+		})
+		require.NoError(t, err)
+		res304Ev <- live
+	}()
+	<-ent304Ev
+	_, _, _ = c2.refreshLive(context.Background(), key, func(context.Context, string) (*dppsCatalogEntry, error) {
+		return &dppsCatalogEntry{resp: &OpenAIModelsResponse{Body: v2Body, ETag: `"v2"`}, upstreamETag: `"up-v2"`, complete: false}, nil
+	})
+	c2.mu.Lock()
+	delete(c2.entries, key)
+	c2.mu.Unlock()
+	close(rel304Ev)
+	require.False(t, <-res304Ev)
+	_, evState := c2.get(key, time.Now())
+	require.Equal(t, dppsCatalogCacheMiss, evState)
+
+	// Older 200 completing after newer 200 must return live == false and keep newer entry.
+	entOld200 := make(chan struct{})
+	relOld200 := make(chan struct{})
+	oldLiveCh := make(chan bool, 1)
+	go func() {
+		entry, live, err := c2.refreshLive(context.Background(), key, func(context.Context, string) (*dppsCatalogEntry, error) {
+			close(entOld200)
+			<-relOld200
+			return &dppsCatalogEntry{resp: &OpenAIModelsResponse{Body: []byte(`{"models":[{"slug":"gpt-6.3-old"}]}`), ETag: `"old"`}, upstreamETag: `"up-old"`, complete: true}, nil
+		})
+		require.NoError(t, err)
+		require.Equal(t, string(v2Body), string(entry.resp.Body))
+		oldLiveCh <- live
+	}()
+	<-entOld200
+	_, liveFast, errFast := c2.refreshLive(context.Background(), key, func(context.Context, string) (*dppsCatalogEntry, error) {
+		return &dppsCatalogEntry{resp: &OpenAIModelsResponse{Body: v2Body, ETag: `"v2"`}, upstreamETag: `"up-v2"`, complete: false}, nil
+	})
+	require.NoError(t, errFast)
+	require.True(t, liveFast)
+	close(relOld200)
+	require.False(t, <-oldLiveCh)
+	gotFast, fastState := c2.get(key, time.Now())
+	require.Equal(t, dppsCatalogCacheFresh, fastState)
+	require.Equal(t, string(v2Body), string(gotFast.resp.Body))
 
 	// refreshAsync inner fresh check must report live == false.
 	calledFetch := false

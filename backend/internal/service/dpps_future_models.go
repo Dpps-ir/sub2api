@@ -285,6 +285,7 @@ type dppsCatalogEntry struct {
 	staleUntil   time.Time
 	order        uint64
 	version      uint64
+	fetchSeq     uint64
 }
 
 type dppsCatalogRefreshResult struct {
@@ -301,10 +302,13 @@ const (
 )
 
 type dppsServiceCatalogCache struct {
-	mu        sync.Mutex
-	entries   map[string]dppsCatalogEntry
-	nextOrder uint64
-	refresh   singleflight.Group
+	mu           sync.Mutex
+	entries      map[string]dppsCatalogEntry
+	keyVersion   map[string]uint64
+	keyFetchSeq  map[string]uint64
+	nextOrder    uint64
+	nextFetchSeq uint64
+	refresh      singleflight.Group
 }
 
 var dppsCatalogCaches = struct {
@@ -370,14 +374,22 @@ func (c *dppsServiceCatalogCache) get(key string, now time.Time) (*dppsCatalogEn
 	return &copied, dppsCatalogCacheStale
 }
 
-func (c *dppsServiceCatalogCache) set(key string, entry dppsCatalogEntry, now time.Time) {
-	if entry.resp == nil || len(entry.resp.Body) > openAIModelsCacheBodyLimit {
-		return
-	}
+func (c *dppsServiceCatalogCache) beginFetchSeq() uint64 {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.nextFetchSeq++
+	return c.nextFetchSeq
+}
+
+func (c *dppsServiceCatalogCache) setLocked(key string, entry dppsCatalogEntry, now time.Time) dppsCatalogEntry {
 	if c.entries == nil {
 		c.entries = make(map[string]dppsCatalogEntry)
+	}
+	if c.keyVersion == nil {
+		c.keyVersion = make(map[string]uint64)
+	}
+	if c.keyFetchSeq == nil {
+		c.keyFetchSeq = make(map[string]uint64)
 	}
 	if _, exists := c.entries[key]; !exists && len(c.entries) >= openAIModelsCacheMaxEntries {
 		oldestKey := ""
@@ -396,24 +408,79 @@ func (c *dppsServiceCatalogCache) set(key string, entry dppsCatalogEntry, now ti
 			delete(c.entries, oldestKey)
 		}
 	}
+	if entry.fetchSeq == 0 {
+		c.nextFetchSeq++
+		entry.fetchSeq = c.nextFetchSeq
+	}
 	c.nextOrder++
 	entry.order = c.nextOrder
 	entry.version = c.nextOrder
 	entry.expiresAt = now.Add(openAIModelsCacheTTL)
 	entry.staleUntil = now.Add(openAIModelsCacheStaleTTL)
 	c.entries[key] = entry
+	if len(c.keyVersion) > openAIModelsCacheMaxEntries*4 {
+		c.keyVersion = make(map[string]uint64, len(c.entries)+1)
+		c.keyFetchSeq = make(map[string]uint64, len(c.entries)+1)
+		for k, e := range c.entries {
+			c.keyVersion[k] = e.version
+			c.keyFetchSeq[k] = e.fetchSeq
+		}
+	}
+	c.keyVersion[key] = entry.version
+	if entry.fetchSeq > c.keyFetchSeq[key] {
+		c.keyFetchSeq[key] = entry.fetchSeq
+	}
+	return entry
 }
 
-func (c *dppsServiceCatalogCache) renewIfVersion(key string, prevVersion uint64, fallback dppsCatalogEntry, now time.Time) (*dppsCatalogEntry, bool) {
+func (c *dppsServiceCatalogCache) set(key string, entry dppsCatalogEntry, now time.Time) {
+	if entry.resp == nil || len(entry.resp.Body) > openAIModelsCacheBodyLimit {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.setLocked(key, entry, now)
+}
+
+func (c *dppsServiceCatalogCache) setIfNotSuperseded(key string, fetchSeq uint64, entry dppsCatalogEntry, now time.Time) (*dppsCatalogEntry, bool) {
+	if entry.resp == nil || len(entry.resp.Body) > openAIModelsCacheBodyLimit {
+		copied := entry
+		return &copied, true
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if cur, ok := c.entries[key]; ok && cur.fetchSeq > fetchSeq {
+		copied := cur
+		return &copied, false
+	}
+	if c.keyFetchSeq != nil && c.keyFetchSeq[key] > fetchSeq {
+		copied := entry
+		return &copied, false
+	}
+	entry.fetchSeq = fetchSeq
+	stored := c.setLocked(key, entry, now)
+	return &stored, true
+}
+
+func (c *dppsServiceCatalogCache) renewIfVersion(key string, prevVersion, fetchSeq uint64, fallback dppsCatalogEntry, now time.Time) (*dppsCatalogEntry, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.entries == nil {
 		c.entries = make(map[string]dppsCatalogEntry)
 	}
 	if cur, ok := c.entries[key]; ok {
-		if cur.version != prevVersion {
+		if cur.version != prevVersion || cur.fetchSeq > fetchSeq {
 			copied := cur
 			return &copied, false
+		}
+		if fetchSeq > cur.fetchSeq {
+			cur.fetchSeq = fetchSeq
+		}
+		if c.keyFetchSeq == nil {
+			c.keyFetchSeq = make(map[string]uint64)
+		}
+		if cur.fetchSeq > c.keyFetchSeq[key] {
+			c.keyFetchSeq[key] = cur.fetchSeq
 		}
 		c.nextOrder++
 		cur.order = c.nextOrder
@@ -423,38 +490,27 @@ func (c *dppsServiceCatalogCache) renewIfVersion(key string, prevVersion uint64,
 		copied := cur
 		return &copied, true
 	}
+	if c.keyVersion != nil && c.keyVersion[key] != prevVersion {
+		copied := fallback
+		return &copied, false
+	}
+	if c.keyFetchSeq != nil && c.keyFetchSeq[key] > fetchSeq {
+		copied := fallback
+		return &copied, false
+	}
 	if fallback.resp == nil || len(fallback.resp.Body) > openAIModelsCacheBodyLimit {
 		copied := fallback
 		return &copied, false
 	}
-	if len(c.entries) >= openAIModelsCacheMaxEntries {
-		oldestKey := ""
-		var oldestOrder uint64
-		for k, e := range c.entries {
-			if !now.Before(e.staleUntil) {
-				delete(c.entries, k)
-				continue
-			}
-			if oldestKey == "" || e.order < oldestOrder {
-				oldestKey = k
-				oldestOrder = e.order
-			}
-		}
-		if len(c.entries) >= openAIModelsCacheMaxEntries && oldestKey != "" {
-			delete(c.entries, oldestKey)
-		}
+	if fetchSeq > fallback.fetchSeq {
+		fallback.fetchSeq = fetchSeq
 	}
-	c.nextOrder++
-	fallback.order = c.nextOrder
-	fallback.version = c.nextOrder
-	fallback.expiresAt = now.Add(openAIModelsCacheTTL)
-	fallback.staleUntil = now.Add(openAIModelsCacheStaleTTL)
-	c.entries[key] = fallback
-	copied := fallback
-	return &copied, true
+	stored := c.setLocked(key, fallback, now)
+	return &stored, true
 }
 
 func (c *dppsServiceCatalogCache) refreshLive(ctx context.Context, cacheKey string, fetch func(ctx context.Context, ifNoneMatch string) (*dppsCatalogEntry, error)) (*dppsCatalogEntry, bool, error) {
+	fetchSeq := c.beginFetchSeq()
 	cached, state := c.get(cacheKey, time.Now())
 	ifNoneMatch := ""
 	if state != dppsCatalogCacheMiss && cached != nil && cached.resp != nil && !cached.resp.NotModified {
@@ -473,16 +529,16 @@ func (c *dppsServiceCatalogCache) refreshLive(ctx context.Context, cacheKey stri
 		if ifNoneMatch == "" || cached == nil || cached.resp == nil || cached.resp.NotModified {
 			return nil, false, invalidOpenAIModelsList(fmt.Errorf("upstream returned 304 without a validated cached catalog"))
 		}
-		renewed, _ := c.renewIfVersion(cacheKey, cached.version, *cached, time.Now())
-		return renewed, true, nil
+		renewed, ok := c.renewIfVersion(cacheKey, cached.version, fetchSeq, *cached, time.Now())
+		return renewed, ok, nil
 	}
-	stored := *entry
-	c.set(cacheKey, stored, time.Now())
-	return &stored, true, nil
+	finalEntry, wrote := c.setIfNotSuperseded(cacheKey, fetchSeq, *entry, time.Now())
+	return finalEntry, wrote, nil
 }
 
 func (c *dppsServiceCatalogCache) refreshAsync(cacheKey string, fetch func(ctx context.Context, ifNoneMatch string) (*dppsCatalogEntry, error)) <-chan singleflight.Result {
 	return c.refresh.DoChan(cacheKey, func() (any, error) {
+		fetchSeq := c.beginFetchSeq()
 		cached, state := c.get(cacheKey, time.Now())
 		if state == dppsCatalogCacheFresh && cached != nil {
 			copied := *cached
@@ -505,12 +561,11 @@ func (c *dppsServiceCatalogCache) refreshAsync(cacheKey string, fetch func(ctx c
 			if ifNoneMatch == "" || cached == nil || cached.resp == nil || cached.resp.NotModified {
 				return nil, invalidOpenAIModelsList(fmt.Errorf("upstream returned 304 without a validated cached catalog"))
 			}
-			renewed, _ := c.renewIfVersion(cacheKey, cached.version, *cached, time.Now())
-			return dppsCatalogRefreshResult{entry: renewed, live: true}, nil
+			renewed, ok := c.renewIfVersion(cacheKey, cached.version, fetchSeq, *cached, time.Now())
+			return dppsCatalogRefreshResult{entry: renewed, live: ok}, nil
 		}
-		stored := *entry
-		c.set(cacheKey, stored, time.Now())
-		return dppsCatalogRefreshResult{entry: &stored, live: true}, nil
+		finalEntry, wrote := c.setIfNotSuperseded(cacheKey, fetchSeq, *entry, time.Now())
+		return dppsCatalogRefreshResult{entry: finalEntry, live: wrote}, nil
 	})
 }
 
@@ -790,20 +845,30 @@ func dppsAppendUniqueSecret(out []string, seen map[string]struct{}, raw string) 
 	return append(out, s)
 }
 
+func dppsAppendHeaderToken(out []string, seen map[string]struct{}, raw string) []string {
+	s := strings.TrimSpace(raw)
+	out = dppsAppendUniqueSecret(out, seen, s)
+	unq := strings.TrimSpace(strings.Trim(s, `"'`))
+	if unq != s {
+		out = dppsAppendUniqueSecret(out, seen, unq)
+	}
+	return out
+}
+
 func dppsExtractHeaderSecretValues(out []string, seen map[string]struct{}, rawVal string) []string {
 	val := strings.TrimSpace(rawVal)
-	out = dppsAppendUniqueSecret(out, seen, val)
+	out = dppsAppendHeaderToken(out, seen, val)
 	low := strings.ToLower(val)
 	switch {
 	case strings.HasPrefix(low, "bearer "):
-		out = dppsAppendUniqueSecret(out, seen, val[7:])
+		out = dppsAppendHeaderToken(out, seen, val[7:])
 	case strings.HasPrefix(low, "basic "):
 		tok := strings.TrimSpace(val[6:])
-		out = dppsAppendUniqueSecret(out, seen, tok)
+		out = dppsAppendHeaderToken(out, seen, tok)
 		if dec, err := base64.StdEncoding.DecodeString(tok); err == nil {
 			if user, pass, ok := strings.Cut(string(dec), ":"); ok {
-				out = dppsAppendUniqueSecret(out, seen, user)
-				out = dppsAppendUniqueSecret(out, seen, pass)
+				out = dppsAppendHeaderToken(out, seen, user)
+				out = dppsAppendHeaderToken(out, seen, pass)
 			}
 		}
 	}
@@ -811,17 +876,17 @@ func dppsExtractHeaderSecretValues(out []string, seen map[string]struct{}, rawVa
 		return r == ';' || r == ',' || unicode.IsSpace(r)
 	}) {
 		p := strings.TrimSpace(seg)
-		lp := strings.ToLower(p)
+		lp := strings.ToLower(strings.Trim(p, `"'`))
 		switch lp {
 		case "bearer", "basic", "token", "apikey", "api_key", "oauth", "digest":
 			continue
 		}
-		out = dppsAppendUniqueSecret(out, seen, p)
+		out = dppsAppendHeaderToken(out, seen, p)
 		if _, cv, ok := strings.Cut(p, "="); ok {
-			out = dppsAppendUniqueSecret(out, seen, cv)
+			out = dppsAppendHeaderToken(out, seen, cv)
 		}
 		if _, cv, ok := strings.Cut(p, ":"); ok {
-			out = dppsAppendUniqueSecret(out, seen, cv)
+			out = dppsAppendHeaderToken(out, seen, cv)
 		}
 	}
 	return out
@@ -862,6 +927,88 @@ func DppsEffectiveAuthSecrets(account, credAccount *Account, authToken string, h
 	return out
 }
 
+func dppsDecodeStrictJSONValue(dec *json.Decoder, firstTok json.Token) (any, error) {
+	if delim, ok := firstTok.(json.Delim); ok {
+		switch delim {
+		case '{':
+			obj := make(map[string]any)
+			seen := make(map[string]struct{})
+			for dec.More() {
+				kt, err := dec.Token()
+				if err != nil {
+					return nil, err
+				}
+				k, ok := kt.(string)
+				if !ok {
+					return nil, errors.New("expected JSON object string key")
+				}
+				if _, dup := seen[k]; dup {
+					return nil, errors.New("duplicate nested JSON object key")
+				}
+				seen[k] = struct{}{}
+				vt, err := dec.Token()
+				if err != nil {
+					return nil, err
+				}
+				val, err := dppsDecodeStrictJSONValue(dec, vt)
+				if err != nil {
+					return nil, err
+				}
+				obj[k] = val
+			}
+			end, err := dec.Token()
+			if err != nil {
+				return nil, err
+			}
+			if ed, ok := end.(json.Delim); !ok || ed != '}' {
+				return nil, errors.New("expected closing JSON brace")
+			}
+			return obj, nil
+		case '[':
+			arr := make([]any, 0)
+			for dec.More() {
+				et, err := dec.Token()
+				if err != nil {
+					return nil, err
+				}
+				elem, err := dppsDecodeStrictJSONValue(dec, et)
+				if err != nil {
+					return nil, err
+				}
+				arr = append(arr, elem)
+			}
+			end, err := dec.Token()
+			if err != nil {
+				return nil, err
+			}
+			if ed, ok := end.(json.Delim); !ok || ed != ']' {
+				return nil, errors.New("expected closing JSON bracket")
+			}
+			return arr, nil
+		default:
+			return nil, errors.New("unexpected JSON delimiter")
+		}
+	}
+	return firstTok, nil
+}
+
+func dppsDecodeStrictJSONPayload(raw json.RawMessage) (any, error) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	tok, err := dec.Token()
+	if err != nil {
+		return nil, err
+	}
+	v, err := dppsDecodeStrictJSONValue(dec, tok)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return nil, errors.New("unexpected trailing JSON token")
+	}
+	return v, nil
+}
+
 func dppsSanitizeJSONValue(v any, idField string, isRootItem bool, secrets []string) (any, bool) {
 	switch tv := v.(type) {
 	case string:
@@ -891,6 +1038,10 @@ func dppsSanitizeJSONValue(v any, idField string, isRootItem bool, secrets []str
 				out[k] = mv
 				continue
 			}
+			if DppsIDContainsAnySecret(k, secrets) || dppsCredShapeRE.MatchString(k) {
+				scrubbed = true
+				continue
+			}
 			cleaned, fieldScrubbed := dppsSanitizeJSONValue(mv, "", false, secrets)
 			if fieldScrubbed {
 				scrubbed = true
@@ -907,24 +1058,19 @@ func dppsSanitizeJSONValue(v any, idField string, isRootItem bool, secrets []str
 }
 
 func dppsSanitizeRawJSONPayload(raw json.RawMessage, idField string, isRootItem bool, secrets []string) (json.RawMessage, bool, error) {
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.UseNumber()
-	var parsed any
-	if err := dec.Decode(&parsed); err != nil {
+	parsed, err := dppsDecodeStrictJSONPayload(raw)
+	if err != nil {
 		return nil, false, err
 	}
 	cleaned, scrubbed := dppsSanitizeJSONValue(parsed, idField, isRootItem, secrets)
-	if !scrubbed {
-		return raw, false, nil
-	}
 	if cleaned == nil {
-		return nil, true, nil
+		return nil, scrubbed, nil
 	}
 	rebuilt, err := json.Marshal(cleaned)
 	if err != nil {
 		return nil, false, err
 	}
-	return json.RawMessage(rebuilt), true, nil
+	return json.RawMessage(rebuilt), scrubbed, nil
 }
 
 func dppsSanitizeOpenAIModelsBody(rawBody []byte, fromManifest bool, secrets []string) ([]byte, bool, error) {
