@@ -567,11 +567,20 @@ func (h *GatewayHandler) dppsObserveLiveOpenAIModelsWithMode(ctx context.Context
 				ent.inFlight--
 			}
 			ent.lastTouched = now
-			if obsGen < ent.lastAppliedGen && ent.lastAppliedOutcome == dppsLiveManifestDefinitive {
-				dppsPruneLiveModelsCacheLocked(now, dppsLiveModelsCacheMaxEntries)
-				dppsLiveOpenAIModelsCache.Unlock()
-				released = true
-				return nil, attempted, dppsLiveManifestDefinitive, errors.New("live codex models list unavailable: superseded by definitive rejection")
+			if obsGen < ent.lastAppliedGen {
+				if ent.lastAppliedOutcome == dppsLiveManifestDefinitive {
+					dppsPruneLiveModelsCacheLocked(now, dppsLiveModelsCacheMaxEntries)
+					dppsLiveOpenAIModelsCache.Unlock()
+					released = true
+					return nil, attempted, dppsLiveManifestDefinitive, errors.New("live codex models list unavailable: superseded by definitive rejection")
+				}
+				if ent.lastAppliedOutcome == dppsLiveManifestAuthoritative {
+					cached := append([]string(nil), ent.models...)
+					dppsPruneLiveModelsCacheLocked(now, dppsLiveModelsCacheMaxEntries)
+					dppsLiveOpenAIModelsCache.Unlock()
+					released = true
+					return cached, attempted, dppsLiveManifestAuthoritative, nil
+				}
 			}
 		}
 		dppsPruneLiveModelsCacheLocked(now, dppsLiveModelsCacheMaxEntries)

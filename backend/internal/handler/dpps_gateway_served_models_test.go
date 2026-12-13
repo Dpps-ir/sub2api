@@ -1955,6 +1955,9 @@ func TestDppsPinnedOpenAIModelsHTTP_AmbiguousCaseFoldedKeysAndNilService(t *test
 		cookieSecret := "bbbb-cook-test-2222"
 		akSecret := "cccc-ak-test-3333"
 		pinSecret := "998877665544"
+		padZeroPin := pinSecret + "." + strings.Repeat("0", 260)
+		leadExpPin := "0." + strings.Repeat("0", 260) + pinSecret + "e272"
+		overBudgetNum := strings.Repeat("123456789", 30)
 		bareTokKey := "token"
 		bareTokVal := "opaque-unfamiliar-tok2"
 		seat := newPinnedCodexAccount(752, service.StatusActive, true, false)
@@ -1966,10 +1969,10 @@ func TestDppsPinnedOpenAIModelsHTTP_AmbiguousCaseFoldedKeysAndNilService(t *test
 		}
 		up := &codexModelsPinnedHTTPUpstream{
 			bodies: map[int64]string{
-				752: fmt.Sprintf(`{"object":"list","meta":%q,%q:%q,"root_%s":"ok","access_token":"opaque-unfamiliar-tok",%q:%q,"reflected_pin":%s,"reflected_exp_pin":9.98877665544e11,"data":[{"id":"gpt-6.3-safe","max_output_tokens":128000,"access_token":"opaque-unfamiliar-tok",%q:%q,"tenant_secret":12345,"reflected_pin":%s,"reflected_exp_pin":9.98877665544e11,"description":%q,%q:"leak","nested":{"ok":"clean"}},{"id":"gpt-6.3-dupnest","nested":{"note":%q,"note":"clean"}},{"id":%q},{"id":%q}]}`,
-					cookieSecret, hdrSecret, "val", akSecret, bareTokKey, bareTokVal, pinSecret, bareTokKey, bareTokVal, pinSecret, "desc "+hdrSecret, hdrSecret, hdrSecret, hdrSecret, cookieSecret),
-				753: fmt.Sprintf(`{"object":"list","root_%s":"ok","access_token":"opaque-unfamiliar-tok",%q:%q,"reflected_pin":%s,"reflected_exp_pin":9.98877665544e11,"models":[{"slug":"gpt-6.3-safe","context_window":400000,"max_output_tokens":128000,"access_token":"opaque-unfamiliar-tok",%q:%q,"tenant_secret":12345,"reflected_pin":%s,"reflected_exp_pin":9.98877665544e11}]}`,
-					akSecret, bareTokKey, bareTokVal, pinSecret, bareTokKey, bareTokVal, pinSecret),
+				752: fmt.Sprintf(`{"object":"list","meta":%q,%q:%q,"root_%s":"ok","access_token":"opaque-unfamiliar-tok",%q:%q,"reflected_pin":%s,"reflected_exp_pin":9.98877665544e11,"reflected_pad_pin":%s,"reflected_lead_exp_pin":%s,"reflected_overbudget":%s,"data":[{"id":"gpt-6.3-safe","max_output_tokens":128000,"access_token":"opaque-unfamiliar-tok",%q:%q,"tenant_secret":12345,"reflected_pin":%s,"reflected_exp_pin":9.98877665544e11,"reflected_pad_pin":%s,"reflected_lead_exp_pin":%s,"reflected_overbudget":%s,"description":%q,%q:"leak","nested":{"ok":"clean"}},{"id":"gpt-6.3-dupnest","nested":{"note":%q,"note":"clean"}},{"id":%q},{"id":%q}]}`,
+					cookieSecret, hdrSecret, "val", akSecret, bareTokKey, bareTokVal, pinSecret, padZeroPin, leadExpPin, overBudgetNum, bareTokKey, bareTokVal, pinSecret, padZeroPin, leadExpPin, overBudgetNum, "desc "+hdrSecret, hdrSecret, hdrSecret, hdrSecret, cookieSecret),
+				753: fmt.Sprintf(`{"object":"list","root_%s":"ok","access_token":"opaque-unfamiliar-tok",%q:%q,"reflected_pin":%s,"reflected_exp_pin":9.98877665544e11,"reflected_pad_pin":%s,"reflected_lead_exp_pin":%s,"reflected_overbudget":%s,"models":[{"slug":"gpt-6.3-safe","context_window":400000,"max_output_tokens":128000,"access_token":"opaque-unfamiliar-tok",%q:%q,"tenant_secret":12345,"reflected_pin":%s,"reflected_exp_pin":9.98877665544e11,"reflected_pad_pin":%s,"reflected_lead_exp_pin":%s,"reflected_overbudget":%s}]}`,
+					akSecret, bareTokKey, bareTokVal, pinSecret, padZeroPin, leadExpPin, overBudgetNum, bareTokKey, bareTokVal, pinSecret, padZeroPin, leadExpPin, overBudgetNum),
 			},
 		}
 		og := service.NewOpenAIGatewayService(
@@ -1985,7 +1988,7 @@ func TestDppsPinnedOpenAIModelsHTTP_AmbiguousCaseFoldedKeysAndNilService(t *test
 		require.False(t, comp1)
 		require.Contains(t, string(r1.Body), "gpt-6.3-safe")
 		require.Contains(t, string(r1.Body), `"context_window":272000`)
-		for _, leaked := range []string{hdrSecret, cookieSecret, akSecret, pinSecret, "9.98877665544e11", "reflected_exp_pin", "root_", "access_token", "opaque-unfamiliar-tok", "opaque-unfamiliar-tok2", `"token"`, "tenant_secret"} {
+		for _, leaked := range []string{hdrSecret, cookieSecret, akSecret, pinSecret, "9.98877665544e11", "reflected_exp_pin", "reflected_pad_pin", "reflected_lead_exp_pin", "reflected_overbudget", "123456789123456789", "root_", "access_token", "opaque-unfamiliar-tok", "opaque-unfamiliar-tok2", `"token"`, "tenant_secret"} {
 			require.NotContains(t, string(r1.Body), leaked)
 		}
 
@@ -1996,7 +1999,7 @@ func TestDppsPinnedOpenAIModelsHTTP_AmbiguousCaseFoldedKeysAndNilService(t *test
 		require.False(t, comp2)
 		require.Contains(t, string(r2.Body), "gpt-6.3-safe")
 		require.Contains(t, string(r2.Body), `"context_window":272000`)
-		for _, leaked := range []string{hdrSecret, cookieSecret, akSecret, pinSecret, "9.98877665544e11", "reflected_exp_pin", "root_", "access_token", "opaque-unfamiliar-tok", "opaque-unfamiliar-tok2", `"token"`, "tenant_secret"} {
+		for _, leaked := range []string{hdrSecret, cookieSecret, akSecret, pinSecret, "9.98877665544e11", "reflected_exp_pin", "reflected_pad_pin", "reflected_lead_exp_pin", "reflected_overbudget", "123456789123456789", "root_", "access_token", "opaque-unfamiliar-tok", "opaque-unfamiliar-tok2", `"token"`, "tenant_secret"} {
 			require.NotContains(t, string(r2.Body), leaked)
 		}
 
@@ -2008,7 +2011,7 @@ func TestDppsPinnedOpenAIModelsHTTP_AmbiguousCaseFoldedKeysAndNilService(t *test
 		require.True(t, liveM1)
 		require.True(t, compM1)
 		require.Contains(t, string(rm1.Body), `"max_output_tokens":128000`)
-		for _, leaked := range []string{akSecret, pinSecret, "9.98877665544e11", "reflected_exp_pin", "access_token", "opaque-unfamiliar-tok", "opaque-unfamiliar-tok2", `"token"`, "tenant_secret"} {
+		for _, leaked := range []string{akSecret, pinSecret, "9.98877665544e11", "reflected_exp_pin", "reflected_pad_pin", "reflected_lead_exp_pin", "reflected_overbudget", "123456789123456789", "access_token", "opaque-unfamiliar-tok", "opaque-unfamiliar-tok2", `"token"`, "tenant_secret"} {
 			require.NotContains(t, string(rm1.Body), leaked)
 		}
 
@@ -2017,9 +2020,88 @@ func TestDppsPinnedOpenAIModelsHTTP_AmbiguousCaseFoldedKeysAndNilService(t *test
 		require.False(t, liveM2)
 		require.True(t, compM2)
 		require.Contains(t, string(rm2.Body), `"max_output_tokens":128000`)
-		for _, leaked := range []string{akSecret, pinSecret, "9.98877665544e11", "reflected_exp_pin", "access_token", "opaque-unfamiliar-tok", "opaque-unfamiliar-tok2", `"token"`, "tenant_secret"} {
+		for _, leaked := range []string{akSecret, pinSecret, "9.98877665544e11", "reflected_exp_pin", "reflected_pad_pin", "reflected_lead_exp_pin", "reflected_overbudget", "123456789123456789", "access_token", "opaque-unfamiliar-tok", "opaque-unfamiliar-tok2", `"token"`, "tenant_secret"} {
 			require.NotContains(t, string(rm2.Body), leaked)
 		}
+	})
+
+	t.Run("older_partial_observation_after_newer_authoritative_empty_returns_empty_authoritative", func(t *testing.T) {
+		seat1 := newPinnedCodexAccount(754, service.StatusActive, true, false)
+		seat1.Type = service.AccountTypeOAuth
+		seat1.Credentials = map[string]any{"access_token": "tok-obs-phase1", "chatgpt_account_id": "acct-obs-1"}
+		seat2 := newPinnedCodexAccount(755, service.StatusActive, true, false)
+		seat2.Type = service.AccountTypeOAuth
+		seat2.Credentials = map[string]any{"access_token": "tok-obs-phase2", "chatgpt_account_id": "acct-obs-2"}
+		grp := &service.Group{ID: 754, Platform: service.PlatformOpenAI}
+		t.Cleanup(func() {
+			dppsDeleteCacheEntryForTest(dppsLiveModelsKeyForGroup(grp))
+		})
+
+		startedPartial := make(chan struct{})
+		releasePartial := make(chan struct{})
+		var startedOnce sync.Once
+		var releaseOnce sync.Once
+		closeRelease := func() {
+			releaseOnce.Do(func() { close(releasePartial) })
+		}
+		var phase atomic.Int32
+		phase.Store(1)
+		phasedRepo := &dppsPhasedAccountRepo{
+			phase: &phase,
+			byPh: map[int32][]service.Account{
+				1: {seat1},
+				2: {seat2},
+			},
+		}
+		oauthSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if strings.Contains(r.Header.Get("Authorization"), "tok-obs-phase1") {
+				startedOnce.Do(func() { close(startedPartial) })
+				<-releasePartial
+				_, _ = w.Write([]byte(`{"models":[{"slug":"gpt-6.3-stale"},{"slug":"seat"}]}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"models":[]}`))
+		}))
+		defer oauthSrv.Close()
+		defer closeRelease()
+		t.Setenv("SUB2API_TEST_CHATGPT_BASE_URL", oauthSrv.URL)
+
+		og := service.NewOpenAIGatewayService(
+			phasedRepo,
+			nil, nil, nil, nil, nil, nil, &config.Config{RunMode: config.RunModeSimple}, nil, nil, nil, nil, nil,
+			nil,
+			nil, nil, nil, nil, nil, nil, nil, nil,
+		)
+		h := &GatewayHandler{
+			gatewayService:       service.NewGatewayService(phasedRepo, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil),
+			openAIGatewayService: og,
+			maxAccountSwitches:   3,
+		}
+
+		type obsRes struct {
+			ids     []string
+			outcome dppsLiveManifestOutcome
+			err     error
+		}
+		ch1 := make(chan obsRes, 1)
+		go func() {
+			ids, _, outcome, err := h.dppsObserveLiveOpenAIModelsWithMode(context.Background(), grp, true)
+			ch1 <- obsRes{ids: ids, outcome: outcome, err: err}
+		}()
+		<-startedPartial
+
+		phase.Store(2)
+		ids2, _, outcome2, err2 := h.dppsObserveLiveOpenAIModelsWithMode(context.Background(), grp, true)
+		require.NoError(t, err2)
+		require.Equal(t, dppsLiveManifestAuthoritative, outcome2)
+		require.Empty(t, ids2)
+
+		closeRelease()
+		r1 := <-ch1
+		require.NoError(t, r1.err)
+		require.Equal(t, dppsLiveManifestAuthoritative, r1.outcome)
+		require.Empty(t, r1.ids)
 	})
 
 	t.Run("non_openai_early_return_filters_g17_slugs", func(t *testing.T) {
@@ -2056,4 +2138,45 @@ type dppsScriptedUpstream struct {
 
 func (u *dppsScriptedUpstream) Do(req *http.Request, _ string, _ int64, _ int) (*http.Response, error) {
 	return u.fn(req)
+}
+
+type dppsPhasedAccountRepo struct {
+	service.AccountRepository
+	phase *atomic.Int32
+	byPh  map[int32][]service.Account
+}
+
+func (r *dppsPhasedAccountRepo) GetByID(_ context.Context, id int64) (*service.Account, error) {
+	for _, list := range r.byPh {
+		for i := range list {
+			if list[i].ID == id {
+				acc := list[i]
+				return &acc, nil
+			}
+		}
+	}
+	return nil, service.ErrNoAvailableAccounts
+}
+
+func (r *dppsPhasedAccountRepo) ListSchedulableByPlatform(_ context.Context, platform string) ([]service.Account, error) {
+	src := r.byPh[r.phase.Load()]
+	out := make([]service.Account, 0, len(src))
+	for _, a := range src {
+		if a.Platform == platform {
+			out = append(out, a)
+		}
+	}
+	return out, nil
+}
+
+func (r *dppsPhasedAccountRepo) ListSchedulableByGroupID(_ context.Context, _ int64) ([]service.Account, error) {
+	return append([]service.Account(nil), r.byPh[r.phase.Load()]...), nil
+}
+
+func (r *dppsPhasedAccountRepo) ListByGroup(ctx context.Context, groupID int64) ([]service.Account, error) {
+	return r.ListSchedulableByGroupID(ctx, groupID)
+}
+
+func (r *dppsPhasedAccountRepo) ListModelAvailabilityCandidates(_ context.Context, _ *int64, _ []string, _ bool) ([]service.Account, error) {
+	return append([]service.Account(nil), r.byPh[r.phase.Load()]...), nil
 }

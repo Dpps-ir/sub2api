@@ -1063,10 +1063,10 @@ func dppsIsSensitiveJSONFieldName(k string) bool {
 	return false
 }
 
-func dppsCanonicalJSONNumberStrings(raw string) []string {
+func dppsCanonicalJSONNumberStrings(raw string) ([]string, bool) {
 	s := strings.TrimSpace(raw)
-	if s == "" {
-		return nil
+	if s == "" || len(s) > 4096 {
+		return nil, false
 	}
 	cands := []string{s}
 	neg := false
@@ -1088,9 +1088,6 @@ func dppsCanonicalJSONNumberStrings(raw string) []string {
 		intPart = mant[:dot]
 		fracPart = mant[dot+1:]
 	}
-	if intPart == "" && fracPart == "" {
-		return cands
-	}
 	isDigits := func(v string) bool {
 		for i := 0; i < len(v); i++ {
 			if v[i] < '0' || v[i] > '9' {
@@ -1099,60 +1096,56 @@ func dppsCanonicalJSONNumberStrings(raw string) []string {
 		}
 		return true
 	}
-	if !isDigits(intPart) || !isDigits(fracPart) {
-		return cands
+	if (intPart == "" && fracPart == "") || !isDigits(intPart) || !isDigits(fracPart) {
+		return cands, false
 	}
 	digits := intPart + fracPart
-	if len(digits) == 0 || len(digits) > 256 {
-		return cands
-	}
-	exp := 0
-	expOverflow := false
+	lead := len(digits) - len(strings.TrimLeft(digits, "0"))
+	nz := strings.TrimRight(digits[lead:], "0")
 	if expStr != "" {
 		eBody := expStr
 		if eBody[0] == '+' || eBody[0] == '-' {
 			eBody = eBody[1:]
 		}
 		if eBody == "" || !isDigits(eBody) {
-			return cands
-		}
-		v, err := strconv.Atoi(expStr)
-		if err != nil {
-			expOverflow = true
-		} else {
-			exp = v
+			return cands, false
 		}
 	}
-	pos := len(intPart) + exp
-	if expOverflow || pos < -256 || pos > 256 {
-		if sig := strings.TrimRight(strings.TrimLeft(digits, "0"), "0"); sig != "" {
-			cands = append(cands, sig)
+	if nz == "" {
+		if cands[0] != "0" {
+			cands = append(cands, "0")
 		}
-		return cands
+		return cands, true
+	}
+	if len(nz) > 256 {
+		return cands, false
+	}
+	exp := 0
+	if expStr != "" {
+		v, err := strconv.Atoi(expStr)
+		if err != nil {
+			return cands, false
+		}
+		exp = v
+	}
+	pos := len(intPart) - lead + exp
+	if pos < -256 || pos > 256 {
+		return cands, false
 	}
 	var dec string
 	if pos <= 0 {
-		dec = "0." + strings.Repeat("0", -pos) + digits
-	} else if pos >= len(digits) {
-		dec = digits + strings.Repeat("0", pos-len(digits))
+		dec = "0." + strings.Repeat("0", -pos) + nz
+	} else if pos >= len(nz) {
+		dec = nz + strings.Repeat("0", pos-len(nz))
 	} else {
-		dec = digits[:pos] + "." + digits[pos:]
+		dec = nz[:pos] + "." + nz[pos:]
 	}
 	if dot := strings.IndexByte(dec, '.'); dot >= 0 {
-		ip := strings.TrimLeft(dec[:dot], "0")
-		if ip == "" {
-			ip = "0"
-		}
 		fp := strings.TrimRight(dec[dot+1:], "0")
 		if fp != "" {
-			dec = ip + "." + fp
+			dec = dec[:dot] + "." + fp
 		} else {
-			dec = ip
-		}
-	} else {
-		dec = strings.TrimLeft(dec, "0")
-		if dec == "" {
-			dec = "0"
+			dec = dec[:dot]
 		}
 	}
 	if neg && dec != "0" {
@@ -1161,11 +1154,15 @@ func dppsCanonicalJSONNumberStrings(raw string) []string {
 	if dec != cands[0] {
 		cands = append(cands, dec)
 	}
-	return cands
+	return cands, true
 }
 
 func dppsNumberContainsAnySecret(num json.Number, secrets []string) bool {
-	for _, cand := range dppsCanonicalJSONNumberStrings(num.String()) {
+	cands, ok := dppsCanonicalJSONNumberStrings(num.String())
+	if !ok {
+		return true
+	}
+	for _, cand := range cands {
 		if DppsIDContainsAnySecret(cand, secrets) {
 			return true
 		}
