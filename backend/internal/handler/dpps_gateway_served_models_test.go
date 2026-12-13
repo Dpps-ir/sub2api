@@ -3444,6 +3444,67 @@ func TestDppsPinnedOpenAIModelsHTTP_AmbiguousCaseFoldedKeysAndNilService(t *test
 		require.NoError(t, err)
 		require.Equal(t, []string{"claude-sonnet-4-6"}, compIDs)
 	})
+
+	t.Run("pinned_cross_member_numeric_created_secret_scrubbed_on_list_and_retrieve", func(t *testing.T) {
+		numSecret := "1790123456"
+		accA := newPinnedCodexAccount(861, service.StatusActive, true, false)
+		accB := newPinnedCodexAccount(862, service.StatusActive, true, false)
+		accB.Credentials["api_key"] = numSecret
+
+		pinGrp := &service.Group{
+			ID:       861,
+			Platform: service.PlatformOpenAI,
+			CodexModelsManifestConfig: service.GroupCodexModelsManifestConfig{
+				Enabled:    true,
+				AccountIDs: []int64{accA.ID, accB.ID},
+			},
+		}
+		up := &codexModelsPinnedHTTPUpstream{
+			bodies: map[int64]string{
+				accA.ID: `{"object":"list","data":[{"id":"gpt-6.3-astra","created":1790123456}]}`,
+				accB.ID: `{"object":"list","data":[{"id":"gpt-5.3-codex","created":1715000000}]}`,
+			},
+		}
+		og := dppsNewCustomPinnedOpenAISvc([]service.Account{accA, accB}, up)
+		h := &GatewayHandler{openAIGatewayService: og, maxAccountSwitches: 3}
+
+		recList := requestModelForTest(h, pinGrp, "", "")
+		require.Equal(t, http.StatusOK, recList.Code, recList.Body.String())
+		require.Equal(t, "false", recList.Header().Get("X-Models-Authoritative"))
+		require.NotContains(t, recList.Body.String(), numSecret)
+
+		var listPayload struct {
+			Data []map[string]any `json:"data"`
+		}
+		require.NoError(t, json.Unmarshal(recList.Body.Bytes(), &listPayload))
+		byID := make(map[string]map[string]any, len(listPayload.Data))
+		for _, item := range listPayload.Data {
+			id, _ := item["id"].(string)
+			byID[id] = item
+		}
+		require.Contains(t, byID, "gpt-6.3-astra")
+		_, hasScrubbedCreated := byID["gpt-6.3-astra"]["created"]
+		require.False(t, hasScrubbedCreated)
+		require.Contains(t, byID, "gpt-5.3-codex")
+		require.EqualValues(t, 1715000000, byID["gpt-5.3-codex"]["created"])
+
+		recRetrieve := requestModelForTest(h, pinGrp, "gpt-6.3-astra", "")
+		require.Equal(t, http.StatusOK, recRetrieve.Code, recRetrieve.Body.String())
+		require.Equal(t, "false", recRetrieve.Header().Get("X-Models-Authoritative"))
+		require.NotContains(t, recRetrieve.Body.String(), numSecret)
+
+		var retrieveObj map[string]any
+		require.NoError(t, json.Unmarshal(recRetrieve.Body.Bytes(), &retrieveObj))
+		require.Equal(t, "gpt-6.3-astra", retrieveObj["id"])
+		_, hasRetrieveCreated := retrieveObj["created"]
+		require.False(t, hasRetrieveCreated)
+
+		recSafe := requestModelForTest(h, pinGrp, "gpt-5.3-codex", "")
+		require.Equal(t, http.StatusOK, recSafe.Code, recSafe.Body.String())
+		var safeObj map[string]any
+		require.NoError(t, json.Unmarshal(recSafe.Body.Bytes(), &safeObj))
+		require.EqualValues(t, 1715000000, safeObj["created"])
+	})
 }
 
 type dppsDelegatedTestRepo struct {

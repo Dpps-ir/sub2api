@@ -1863,6 +1863,13 @@ func DppsIDContainsAnySecret(id string, secrets []string) bool {
 	return false
 }
 
+func dppsCreatedValueContainsSecret(rawVal json.RawMessage, secrets []string) bool {
+	if _, scrubbed, err := dppsSanitizeRawJSONPayload(rawVal, "", false, secrets); err != nil || scrubbed {
+		return true
+	}
+	return false
+}
+
 func dppsFilterSecretModelIDs(body []byte, secrets []string) ([]byte, bool) {
 	envelope, entries, err := modelCatalogEntries(body, "data")
 	if err != nil {
@@ -1881,6 +1888,19 @@ func dppsFilterSecretModelIDs(body []byte, secrets []string) ([]byte, bool) {
 			if !DppsIsSafeModelID(id) || DppsIDContainsAnySecret(id, secrets) {
 				stripped = true
 				continue
+			}
+		}
+		entryModified := false
+		for k, rawVal := range entry {
+			if strings.EqualFold(k, "created") && dppsCreatedValueContainsSecret(rawVal, secrets) {
+				delete(entry, k)
+				entryModified = true
+				stripped = true
+			}
+		}
+		if entryModified {
+			if rebuiltEntry, merr := json.Marshal(entry); merr == nil {
+				raw = json.RawMessage(rebuiltEntry)
 			}
 		}
 		kept = append(kept, raw)
@@ -2399,23 +2419,7 @@ func (s *OpenAIGatewayService) DppsListSchedulableOpenAIOAuthAccounts(ctx contex
 	return out, hasAnySchedulable, truncated, nil
 }
 
-func dppsCollectEffectiveAuthSecrets(ctx context.Context, repo AccountRepository, groupID *int64, _ string) ([]string, bool) {
-	if repo == nil {
-		return nil, true
-	}
-	var (
-		accounts []Account
-		err      error
-	)
-	if groupID != nil {
-		accounts, err = repo.ListSchedulableByGroupID(ctx, *groupID)
-	} else {
-		accounts, err = repo.ListSchedulable(ctx)
-	}
-	if err != nil {
-		return nil, false
-	}
-	complete := true
+func dppsCollectEffectiveAuthSecretsForAccounts(ctx context.Context, repo AccountRepository, accounts []Account, complete bool) ([]string, bool) {
 	seen := make(map[string]struct{})
 	out := make([]string, 0)
 	for i := range accounts {
@@ -2432,6 +2436,39 @@ func dppsCollectEffectiveAuthSecrets(ctx context.Context, repo AccountRepository
 	return out, complete
 }
 
+func dppsCollectEffectiveAuthSecrets(ctx context.Context, repo AccountRepository, groupID *int64, _ string) ([]string, bool) {
+	if repo == nil {
+		return nil, true
+	}
+	var (
+		accounts []Account
+		err      error
+	)
+	if groupID != nil {
+		accounts, err = repo.ListSchedulableByGroupID(ctx, *groupID)
+	} else {
+		accounts, err = repo.ListSchedulable(ctx)
+	}
+	if err != nil {
+		return nil, false
+	}
+	return dppsCollectEffectiveAuthSecretsForAccounts(ctx, repo, accounts, true)
+}
+
+func dppsCollectAllGroupEffectiveAuthSecrets(ctx context.Context, repo AccountRepository, groupID *int64) ([]string, bool) {
+	if repo == nil {
+		return nil, true
+	}
+	if groupID == nil {
+		return dppsCollectEffectiveAuthSecrets(ctx, repo, nil, "")
+	}
+	accounts, err := repo.ListByGroup(ctx, *groupID)
+	if err != nil {
+		return nil, false
+	}
+	return dppsCollectEffectiveAuthSecretsForAccounts(ctx, repo, accounts, true)
+}
+
 // DppsGroupEffectiveAuthSecrets collects all unique effective credential secrets
 // across schedulable accounts (and resolved shadow owners) in the target scope.
 func (s *GatewayService) DppsGroupEffectiveAuthSecrets(ctx context.Context, groupID *int64, platform string) ([]string, bool) {
@@ -2439,6 +2476,16 @@ func (s *GatewayService) DppsGroupEffectiveAuthSecrets(ctx context.Context, grou
 		return nil, true
 	}
 	return dppsCollectEffectiveAuthSecrets(ctx, s.accountRepo, groupID, platform)
+}
+
+// DppsAllGroupEffectiveAuthSecrets collects all unique effective credential secrets
+// across every account in the group (including paused/disabled/unschedulable members
+// and resolved shadow owners).
+func (s *GatewayService) DppsAllGroupEffectiveAuthSecrets(ctx context.Context, groupID *int64) ([]string, bool) {
+	if s == nil {
+		return nil, true
+	}
+	return dppsCollectAllGroupEffectiveAuthSecrets(ctx, s.accountRepo, groupID)
 }
 
 // DppsGroupEffectiveAuthSecrets collects all unique effective credential secrets

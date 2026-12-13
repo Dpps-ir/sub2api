@@ -109,10 +109,11 @@ type DppsEventsDataSource interface {
 }
 
 type dppsEventsGroupState struct {
-	Hash     string   `json:"hash"`
-	Models   []string `json:"models"`
-	Revision int64    `json:"revision,omitempty"`
-	Name     string   `json:"name,omitempty"`
+	Hash        string   `json:"hash"`
+	Models      []string `json:"models"`
+	Revision    int64    `json:"revision,omitempty"`
+	Name        string   `json:"name,omitempty"`
+	SanitizedV1 bool     `json:"sanitized_v1,omitempty"`
 }
 
 type dppsEventsState struct {
@@ -854,51 +855,20 @@ func (s *DppsEventsService) CheckModels(ctx context.Context) {
 			continue
 		}
 		h := dppsHashModelList(models)
-		epoch, ownerChanged, epochDirty := dppsEnsureGroupNameEpoch(&st, g.GroupID, g.Name)
-		if epochDirty {
+		rev, epoch, added, removed, shouldEmit, groupChanged := dppsReconcileGroupState(&st, g, models, h)
+		if groupChanged {
 			changed = true
 		}
-		prev, had := st.Groups[key]
-		safePrevModels, prevStripped := dppsFilterSafeEventModelIDs(dppsSortedUnique(prev.Models), g.Secrets)
-		if had && prevStripped && dppsHashModelList(safePrevModels) == h && (prev.Name == "" || prev.Name == g.Name) && !ownerChanged {
-			st.Groups[key] = dppsEventsGroupState{Hash: h, Models: models, Revision: prev.Revision, Name: g.Name}
-			if g.Name != "" && prev.Revision > st.GroupNameRevs[g.Name] {
-				st.GroupNameRevs[g.Name] = prev.Revision
+		if shouldEmit {
+			evData := map[string]any{
+				"group_id": g.GroupID, "group_name": g.Name, "group_revision": rev,
+				"added": dppsNonNil(added), "removed": dppsNonNil(removed), "models": models,
 			}
-			changed = true
-			continue
-		}
-		if had && !prevStripped && prev.Hash == h && (prev.Name == "" || prev.Name == g.Name) && !ownerChanged {
-			if prev.Name == "" && g.Name != "" {
-				prev.Name = g.Name
-				st.Groups[key] = prev
-				changed = true
+			if epoch > 0 {
+				evData["group_epoch"] = epoch
 			}
-			if g.Name != "" && prev.Revision > st.GroupNameRevs[g.Name] {
-				st.GroupNameRevs[g.Name] = prev.Revision
-				changed = true
-			}
-			continue
+			s.Emit(ctx, DppsEventModelsChanged, evData)
 		}
-		added, removed := dppsDiffSorted(safePrevModels, models)
-		baseRev := prev.Revision
-		if g.Name != "" && st.GroupNameRevs[g.Name] > baseRev {
-			baseRev = st.GroupNameRevs[g.Name]
-		}
-		rev := baseRev + 1
-		evData := map[string]any{
-			"group_id": g.GroupID, "group_name": g.Name, "group_revision": rev,
-			"added": dppsNonNil(added), "removed": dppsNonNil(removed), "models": models,
-		}
-		if epoch > 0 {
-			evData["group_epoch"] = epoch
-		}
-		s.Emit(ctx, DppsEventModelsChanged, evData)
-		st.Groups[key] = dppsEventsGroupState{Hash: h, Models: models, Revision: rev, Name: g.Name}
-		if g.Name != "" {
-			st.GroupNameRevs[g.Name] = rev
-		}
-		changed = true
 	}
 	for key := range st.Groups {
 		if !seen[key] {
@@ -908,6 +878,85 @@ func (s *DppsEventsService) CheckModels(ctx context.Context) {
 	}
 	if changed {
 		s.saveState(ctx, st)
+	}
+}
+
+func dppsReconcileGroupState(st *dppsEventsState, g DppsEventGroupModels, models []string, h string) (rev int64, epoch int64, added, removed []string, shouldEmit bool, stateChanged bool) {
+	if st.Groups == nil {
+		st.Groups = map[string]dppsEventsGroupState{}
+	}
+	if st.GroupNameRevs == nil {
+		st.GroupNameRevs = map[string]int64{}
+	}
+	key := strconv.FormatInt(g.GroupID, 10)
+	epoch, ownerChanged, stateChanged := dppsEnsureGroupNameEpoch(st, g.GroupID, g.Name)
+	prev, had := st.Groups[key]
+	safePrevModels, prevStripped := dppsFilterSafeEventModelIDs(dppsSortedUnique(prev.Models), g.Secrets)
+	safePrevHash := dppsHashModelList(safePrevModels)
+	nameChanged := prev.Name != "" && g.Name != "" && prev.Name != g.Name
+	nameBehind := g.Name != "" && prev.Revision < st.GroupNameRevs[g.Name]
+	legacyUnverified := had && !prev.SanitizedV1
+
+	baseRev := prev.Revision
+	if g.Name != "" && st.GroupNameRevs[g.Name] > baseRev {
+		baseRev = st.GroupNameRevs[g.Name]
+	}
+	rawAdded, rawRemoved := dppsDiffSorted(safePrevModels, models)
+
+	switch {
+	case !had:
+		rev = baseRev + 1
+		added = rawAdded
+		st.Groups[key] = dppsEventsGroupState{Hash: h, Models: models, Revision: rev, Name: g.Name, SanitizedV1: true}
+		if g.Name != "" {
+			st.GroupNameRevs[g.Name] = rev
+		}
+		return rev, epoch, added, nil, true, true
+
+	case legacyUnverified:
+		if len(rawAdded) == 0 && !ownerChanged && !nameChanged && !nameBehind && prev.Revision > 0 {
+			rev = prev.Revision
+			name := prev.Name
+			if g.Name != "" {
+				name = g.Name
+			}
+			st.Groups[key] = dppsEventsGroupState{Hash: h, Models: models, Revision: rev, Name: name, SanitizedV1: true}
+			if g.Name != "" && rev > st.GroupNameRevs[g.Name] {
+				st.GroupNameRevs[g.Name] = rev
+			}
+			return rev, epoch, nil, nil, false, true
+		}
+		rev = baseRev + 1
+		added = rawAdded
+		st.Groups[key] = dppsEventsGroupState{Hash: h, Models: models, Revision: rev, Name: g.Name, SanitizedV1: true}
+		if g.Name != "" {
+			st.GroupNameRevs[g.Name] = rev
+		}
+		return rev, epoch, added, nil, true, true
+
+	default:
+		if safePrevHash == h && !ownerChanged && !nameChanged && !nameBehind && prev.Revision > 0 {
+			rev = prev.Revision
+			if prevStripped || prev.Hash != h || (prev.Name == "" && g.Name != "") || (g.Name != "" && rev > st.GroupNameRevs[g.Name]) {
+				name := prev.Name
+				if g.Name != "" {
+					name = g.Name
+				}
+				st.Groups[key] = dppsEventsGroupState{Hash: h, Models: models, Revision: rev, Name: name, SanitizedV1: true}
+				if g.Name != "" && rev > st.GroupNameRevs[g.Name] {
+					st.GroupNameRevs[g.Name] = rev
+				}
+				stateChanged = true
+			}
+			return rev, epoch, nil, nil, false, stateChanged
+		}
+		rev = baseRev + 1
+		added, removed = rawAdded, rawRemoved
+		st.Groups[key] = dppsEventsGroupState{Hash: h, Models: models, Revision: rev, Name: g.Name, SanitizedV1: true}
+		if g.Name != "" {
+			st.GroupNameRevs[g.Name] = rev
+		}
+		return rev, epoch, added, removed, true, true
 	}
 }
 
@@ -967,37 +1016,9 @@ func (s *DppsEventsService) EmitSnapshot(ctx context.Context, cfg *DppsEventsWeb
 			if curStripped {
 				continue
 			}
-			key := strconv.FormatInt(g.GroupID, 10)
-			h := dppsHashModelList(models)
-			epoch, ownerChanged, epochDirty := dppsEnsureGroupNameEpoch(&st, g.GroupID, g.Name)
-			if epochDirty {
+			rev, epoch, _, _, _, groupChanged := dppsReconcileGroupState(&st, g, models, dppsHashModelList(models))
+			if groupChanged {
 				stateChanged = true
-			}
-			prev, had := st.Groups[key]
-			rev := prev.Revision
-			nameChanged := prev.Name != "" && g.Name != "" && prev.Name != g.Name
-			nameBehind := g.Name != "" && rev < st.GroupNameRevs[g.Name]
-			if !had || prev.Hash != h || rev <= 0 || nameChanged || nameBehind || ownerChanged {
-				baseRev := prev.Revision
-				if g.Name != "" && st.GroupNameRevs[g.Name] > baseRev {
-					baseRev = st.GroupNameRevs[g.Name]
-				}
-				rev = baseRev + 1
-				st.Groups[key] = dppsEventsGroupState{Hash: h, Models: models, Revision: rev, Name: g.Name}
-				if g.Name != "" {
-					st.GroupNameRevs[g.Name] = rev
-				}
-				stateChanged = true
-			} else {
-				if prev.Name == "" && g.Name != "" {
-					prev.Name = g.Name
-					st.Groups[key] = prev
-					stateChanged = true
-				}
-				if g.Name != "" && rev > st.GroupNameRevs[g.Name] {
-					st.GroupNameRevs[g.Name] = rev
-					stateChanged = true
-				}
 			}
 			entry := map[string]any{
 				"group_id":       g.GroupID,

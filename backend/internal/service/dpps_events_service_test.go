@@ -1074,8 +1074,18 @@ type dppsEvtAcctRepoStub struct {
 	byID     map[int64]Account
 }
 
-func (r *dppsEvtAcctRepoStub) ListSchedulableByGroupID(context.Context, int64) ([]Account, error) {
+func (r *dppsEvtAcctRepoStub) ListByGroup(context.Context, int64) ([]Account, error) {
 	return append([]Account(nil), r.accounts...), nil
+}
+
+func (r *dppsEvtAcctRepoStub) ListSchedulableByGroupID(context.Context, int64) ([]Account, error) {
+	out := make([]Account, 0, len(r.accounts))
+	for _, acc := range r.accounts {
+		if acc.Status == StatusActive && acc.Schedulable {
+			out = append(out, acc)
+		}
+	}
+	return out, nil
 }
 
 func (r *dppsEvtAcctRepoStub) GetByID(_ context.Context, id int64) (*Account, error) {
@@ -1158,7 +1168,7 @@ func TestDppsEventsService_UpgradeSanitizationAndDataSourceFailClosed(t *testing
 	g2DirtyModels := []string{"gpt-6.3-astra", "gpt-6.4-old", "gpt_liara_preview", "opaque-acct-secret-99"}
 	seedState := dppsStateForTest(map[string]dppsEventsGroupState{
 		"1": {Hash: dppsHashModelList(g1DirtyModels), Models: g1DirtyModels, Revision: 5, Name: "g1"},
-		"2": {Hash: dppsHashModelList(g2DirtyModels), Models: g2DirtyModels, Revision: 7, Name: "g2"},
+		"2": {Hash: dppsHashModelList(g2DirtyModels), Models: g2DirtyModels, Revision: 7, Name: "g2", SanitizedV1: true},
 	})
 	rawSeed, err := json.Marshal(seedState)
 	require.NoError(t, err)
@@ -1218,6 +1228,126 @@ func TestDppsEventsService_UpgradeSanitizationAndDataSourceFailClosed(t *testing
 	require.Equal(t, dppsHashModelList([]string{"gpt-6.3-astra"}), stClean.Groups["1"].Hash)
 	require.Equal(t, int64(8), stClean.Groups["2"].Revision)
 	require.Equal(t, []string{"gpt-6.3-astra", "gpt-6.4-new"}, stClean.Groups["2"].Models)
+}
+
+func TestDppsEventsService_PausedMemberSecretsLegacyUnknownRemovedAndSnapshotFirstRevision(t *testing.T) {
+	// Part A: Paused/unschedulable member credentials are collected by GroupModelLists,
+	// and legacy (SanitizedV1: false) dirty prev.Models with both paused and unknown/rotated
+	// secrets scrubs silently without emitting unverified IDs in removed.
+	activeAcc := Account{
+		ID:          1001,
+		Platform:    PlatformOpenAI,
+		Type:        AccountTypeAPIKey,
+		Status:      StatusActive,
+		Schedulable: true,
+		Credentials: map[string]any{"api_key": "active-member-secret-1001"},
+	}
+	pausedAcc := Account{
+		ID:          1002,
+		Platform:    PlatformOpenAI,
+		Type:        AccountTypeAPIKey,
+		Status:      StatusDisabled,
+		Schedulable: false,
+		Credentials: map[string]any{"api_key": "paused-member-opaque-secret-99"},
+	}
+	acctRepo := &dppsEvtAcctRepoStub{
+		accounts: []Account{activeAcc, pausedAcc},
+		byID:     map[int64]Account{activeAcc.ID: activeAcc, pausedAcc.ID: pausedAcc},
+	}
+	grpRepo := &dppsEvtGroupRepoStub{groups: []Group{{ID: 1, Name: "g-paused", Platform: PlatformOpenAI}}}
+	gw := NewGatewayService(acctRepo, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+	ds := NewDppsEventsDataSource(acctRepo, grpRepo, gw, nil, nil)
+	SetDppsEventsServedModelsLister(func(context.Context, *Group) ([]string, error) {
+		return []string{"gpt-6.3-astra"}, nil
+	})
+	t.Cleanup(func() { SetDppsEventsServedModelsLister(nil) })
+
+	ctx := context.Background()
+	lists, err := ds.GroupModelLists(ctx)
+	require.NoError(t, err)
+	require.Len(t, lists, 1)
+	require.False(t, lists[0].Unavailable)
+	require.Equal(t, []string{"gpt-6.3-astra"}, lists[0].Models)
+	require.Contains(t, lists[0].Secrets, "paused-member-opaque-secret-99")
+	require.Contains(t, lists[0].Secrets, "active-member-secret-1001")
+
+	hLegacy := dppsNewEvtHarness(t, nil, nil, nil)
+	hLegacy.configure(t, func(c *DppsEventsWebhookConfig) {
+		c.EventTypes = []string{DppsEventModelsChanged, DppsEventSnapshotDaily}
+		c.SnapshotTimeUTC = "13:00"
+	})
+	legacyDirty := []string{"gpt-6.3-astra", "paused-member-opaque-secret-99", "rotated-unknown-tok-99"}
+	legacySeed := dppsStateForTest(map[string]dppsEventsGroupState{
+		"1": {Hash: dppsHashModelList(legacyDirty), Models: legacyDirty, Revision: 5, Name: "g-paused", SanitizedV1: false},
+	})
+	legacySeed.GroupNameOwners = map[string]int64{"g-paused": 1}
+	rawLegacy, err := json.Marshal(legacySeed)
+	require.NoError(t, err)
+	hLegacy.repo.data[dppsSettingKeyEventsWebhookState] = string(rawLegacy)
+
+	hLegacy.data.setGroups(lists[0])
+	hLegacy.svc.CheckModels(ctx)
+	require.Empty(t, hLegacy.outbox.bodies(DppsEventModelsChanged))
+	stLegacy := hLegacy.svc.loadState(ctx)
+	require.Equal(t, int64(5), stLegacy.Groups["1"].Revision)
+	require.True(t, stLegacy.Groups["1"].SanitizedV1)
+	require.Equal(t, []string{"gpt-6.3-astra"}, stLegacy.Groups["1"].Models)
+	require.Equal(t, dppsHashModelList([]string{"gpt-6.3-astra"}), stLegacy.Groups["1"].Hash)
+
+	// Part B: Running EmitSnapshot BEFORE CheckModels on revision-5 dirty state
+	// (both legacy SanitizedV1:false and SanitizedV1:true) preserves Revision == 5,
+	// persists SanitizedV1:true with clean models, and suppresses spurious CheckModels events.
+	hSnap := dppsNewEvtHarness(t, nil, nil, nil)
+	hSnap.configure(t, func(c *DppsEventsWebhookConfig) {
+		c.EventTypes = []string{DppsEventModelsChanged, DppsEventSnapshotDaily}
+		c.SnapshotTimeUTC = "13:00"
+	})
+	dirty1 := []string{"gpt-6.3-astra", "gpt_liara_preview", "rotated-unknown-tok-5"}
+	dirty2 := []string{"gpt-6.3-astra", "gpt_liara_preview", "paused-member-secret-5"}
+	snapSeed := dppsStateForTest(map[string]dppsEventsGroupState{
+		"1": {Hash: dppsHashModelList(dirty1), Models: dirty1, Revision: 5, Name: "g-legacy-rev5", SanitizedV1: false},
+		"2": {Hash: dppsHashModelList(dirty2), Models: dirty2, Revision: 5, Name: "g-v1-rev5", SanitizedV1: true},
+	})
+	snapSeed.GroupNameOwners = map[string]int64{"g-legacy-rev5": 1, "g-v1-rev5": 2}
+	rawSnapSeed, err := json.Marshal(snapSeed)
+	require.NoError(t, err)
+	hSnap.repo.data[dppsSettingKeyEventsWebhookState] = string(rawSnapSeed)
+
+	hSnap.data.setGroups(
+		DppsEventGroupModels{GroupID: 1, Name: "g-legacy-rev5", Models: []string{"gpt-6.3-astra"}},
+		DppsEventGroupModels{GroupID: 2, Name: "g-v1-rev5", Models: []string{"gpt-6.3-astra"}, Secrets: []string{"paused-member-secret-5"}},
+	)
+	hSnap.svc.EmitSnapshot(ctx, &DppsEventsWebhookConfig{Enabled: true, EventTypes: []string{DppsEventSnapshotDaily}})
+	snaps := hSnap.outbox.bodies(DppsEventSnapshotDaily)
+	require.Len(t, snaps, 1)
+	rawSnapJSON, err := json.Marshal(snaps[0])
+	require.NoError(t, err)
+	for _, secret := range []string{"gpt_liara_preview", "rotated-unknown-tok-5", "paused-member-secret-5"} {
+		require.NotContains(t, string(rawSnapJSON), secret)
+	}
+	snapGroups := snaps[0]["data"].(map[string]any)["groups"].([]any)
+	require.Len(t, snapGroups, 2)
+	for _, rawEntry := range snapGroups {
+		entry := rawEntry.(map[string]any)
+		require.EqualValues(t, 5, entry["group_revision"])
+		require.Equal(t, []any{"gpt-6.3-astra"}, entry["models"])
+	}
+
+	stAfterSnap := hSnap.svc.loadState(ctx)
+	for _, k := range []string{"1", "2"} {
+		require.Equal(t, int64(5), stAfterSnap.Groups[k].Revision)
+		require.True(t, stAfterSnap.Groups[k].SanitizedV1)
+		require.Equal(t, []string{"gpt-6.3-astra"}, stAfterSnap.Groups[k].Models)
+		require.Equal(t, dppsHashModelList([]string{"gpt-6.3-astra"}), stAfterSnap.Groups[k].Hash)
+	}
+	require.Equal(t, int64(5), stAfterSnap.GroupNameRevs["g-legacy-rev5"])
+	require.Equal(t, int64(5), stAfterSnap.GroupNameRevs["g-v1-rev5"])
+
+	hSnap.svc.CheckModels(ctx)
+	require.Empty(t, hSnap.outbox.bodies(DppsEventModelsChanged))
+	stAfterCheck := hSnap.svc.loadState(ctx)
+	require.Equal(t, int64(5), stAfterCheck.Groups["1"].Revision)
+	require.Equal(t, int64(5), stAfterCheck.Groups["2"].Revision)
 }
 
 func dppsStateForTest(groups map[string]dppsEventsGroupState) dppsEventsState {
