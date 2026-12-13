@@ -92,9 +92,10 @@ type DppsEventOutboxRepository interface {
 
 // DppsEventGroupModels is one group's served model list.
 type DppsEventGroupModels struct {
-	GroupID int64
-	Name    string
-	Models  []string
+	GroupID     int64
+	Name        string
+	Models      []string
+	Unavailable bool
 }
 
 // DppsEventsDataSource reads the state the worker needs (names, model lists, balances).
@@ -107,14 +108,45 @@ type DppsEventsDataSource interface {
 }
 
 type dppsEventsGroupState struct {
-	Hash   string   `json:"hash"`
-	Models []string `json:"models"`
+	Hash     string   `json:"hash"`
+	Models   []string `json:"models"`
+	Revision int64    `json:"revision,omitempty"`
+	Name     string   `json:"name,omitempty"`
 }
 
 type dppsEventsState struct {
 	Groups          map[string]dppsEventsGroupState `json:"groups"`
+	GroupNameRevs   map[string]int64                `json:"group_name_revs,omitempty"`
+	GroupNameEpochs map[string]int64                `json:"group_name_epochs,omitempty"`
+	GroupNameOwners map[string]int64                `json:"group_name_owners,omitempty"`
 	LastVersion     string                          `json:"last_version"`
 	LastSnapshotDay string                          `json:"last_snapshot_day"`
+}
+
+func dppsEnsureGroupNameEpoch(st *dppsEventsState, groupID int64, name string) (epoch int64, ownerChanged bool, dirty bool) {
+	if name == "" {
+		return 0, false, false
+	}
+	if st.GroupNameEpochs == nil {
+		st.GroupNameEpochs = map[string]int64{}
+	}
+	if st.GroupNameOwners == nil {
+		st.GroupNameOwners = map[string]int64{}
+	}
+	curEpoch := st.GroupNameEpochs[name]
+	curOwner := st.GroupNameOwners[name]
+	if curEpoch <= 0 {
+		st.GroupNameEpochs[name] = 1
+		st.GroupNameOwners[name] = groupID
+		return 1, false, true
+	}
+	if curOwner != groupID {
+		curEpoch++
+		st.GroupNameEpochs[name] = curEpoch
+		st.GroupNameOwners[name] = groupID
+		return curEpoch, true, true
+	}
+	return curEpoch, false, false
 }
 
 // DppsEventsService is the outgoing events webhook: an DppsEventSink that writes the
@@ -789,23 +821,54 @@ func (s *DppsEventsService) CheckModels(ctx context.Context) {
 		return
 	}
 	st := s.loadState(ctx)
+	if st.GroupNameRevs == nil {
+		st.GroupNameRevs = map[string]int64{}
+	}
 	changed := false
 	seen := map[string]bool{}
 	for _, g := range groups {
 		key := strconv.FormatInt(g.GroupID, 10)
 		seen[key] = true
+		if g.Unavailable {
+			continue
+		}
 		models := dppsSortedUnique(g.Models)
 		h := dppsHashModelList(models)
+		epoch, ownerChanged, epochDirty := dppsEnsureGroupNameEpoch(&st, g.GroupID, g.Name)
+		if epochDirty {
+			changed = true
+		}
 		prev, had := st.Groups[key]
-		if had && prev.Hash == h {
+		if had && prev.Hash == h && (prev.Name == "" || prev.Name == g.Name) && !ownerChanged {
+			if prev.Name == "" && g.Name != "" {
+				prev.Name = g.Name
+				st.Groups[key] = prev
+				changed = true
+			}
+			if g.Name != "" && prev.Revision > st.GroupNameRevs[g.Name] {
+				st.GroupNameRevs[g.Name] = prev.Revision
+				changed = true
+			}
 			continue
 		}
 		added, removed := dppsDiffSorted(prev.Models, models)
-		s.Emit(ctx, DppsEventModelsChanged, map[string]any{
-			"group_id": g.GroupID, "group_name": g.Name,
+		baseRev := prev.Revision
+		if g.Name != "" && st.GroupNameRevs[g.Name] > baseRev {
+			baseRev = st.GroupNameRevs[g.Name]
+		}
+		rev := baseRev + 1
+		evData := map[string]any{
+			"group_id": g.GroupID, "group_name": g.Name, "group_revision": rev,
 			"added": dppsNonNil(added), "removed": dppsNonNil(removed), "models": models,
-		})
-		st.Groups[key] = dppsEventsGroupState{Hash: h, Models: models}
+		}
+		if epoch > 0 {
+			evData["group_epoch"] = epoch
+		}
+		s.Emit(ctx, DppsEventModelsChanged, evData)
+		st.Groups[key] = dppsEventsGroupState{Hash: h, Models: models, Revision: rev, Name: g.Name}
+		if g.Name != "" {
+			st.GroupNameRevs[g.Name] = rev
+		}
 		changed = true
 	}
 	for key := range st.Groups {
@@ -845,6 +908,7 @@ func (s *DppsEventsService) maybeSnapshot(ctx context.Context, cfg *DppsEventsWe
 		return
 	}
 	s.EmitSnapshot(ctx, cfg)
+	st = s.loadState(ctx)
 	st.LastSnapshotDay = day
 	s.saveState(ctx, st)
 }
@@ -857,9 +921,65 @@ func (s *DppsEventsService) EmitSnapshot(ctx context.Context, cfg *DppsEventsWeb
 		data["seats"] = seats
 	}
 	if groups, err := s.data.GroupModelLists(ctx); err == nil {
+		st := s.loadState(ctx)
+		if st.Groups == nil {
+			st.Groups = map[string]dppsEventsGroupState{}
+		}
+		if st.GroupNameRevs == nil {
+			st.GroupNameRevs = map[string]int64{}
+		}
+		stateChanged := false
 		list := make([]map[string]any, 0, len(groups))
 		for _, g := range groups {
-			list = append(list, map[string]any{"group_id": g.GroupID, "group_name": g.Name, "models": dppsSortedUnique(g.Models)})
+			if g.Unavailable {
+				continue
+			}
+			key := strconv.FormatInt(g.GroupID, 10)
+			models := dppsSortedUnique(g.Models)
+			h := dppsHashModelList(models)
+			epoch, ownerChanged, epochDirty := dppsEnsureGroupNameEpoch(&st, g.GroupID, g.Name)
+			if epochDirty {
+				stateChanged = true
+			}
+			prev, had := st.Groups[key]
+			rev := prev.Revision
+			nameChanged := prev.Name != "" && g.Name != "" && prev.Name != g.Name
+			nameBehind := g.Name != "" && rev < st.GroupNameRevs[g.Name]
+			if !had || prev.Hash != h || rev <= 0 || nameChanged || nameBehind || ownerChanged {
+				baseRev := prev.Revision
+				if g.Name != "" && st.GroupNameRevs[g.Name] > baseRev {
+					baseRev = st.GroupNameRevs[g.Name]
+				}
+				rev = baseRev + 1
+				st.Groups[key] = dppsEventsGroupState{Hash: h, Models: models, Revision: rev, Name: g.Name}
+				if g.Name != "" {
+					st.GroupNameRevs[g.Name] = rev
+				}
+				stateChanged = true
+			} else {
+				if prev.Name == "" && g.Name != "" {
+					prev.Name = g.Name
+					st.Groups[key] = prev
+					stateChanged = true
+				}
+				if g.Name != "" && rev > st.GroupNameRevs[g.Name] {
+					st.GroupNameRevs[g.Name] = rev
+					stateChanged = true
+				}
+			}
+			entry := map[string]any{
+				"group_id":       g.GroupID,
+				"group_name":     g.Name,
+				"models":         dppsNonNil(models),
+				"group_revision": rev,
+			}
+			if epoch > 0 {
+				entry["group_epoch"] = epoch
+			}
+			list = append(list, entry)
+		}
+		if stateChanged {
+			s.saveState(ctx, st)
 		}
 		data["groups"] = list
 	}

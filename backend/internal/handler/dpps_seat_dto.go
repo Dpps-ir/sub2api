@@ -60,9 +60,9 @@ type DppsSeatDTO struct {
 	CreatedAt             time.Time             `json:"created_at"`
 	LastErrorClass        string                `json:"last_error_class"`
 	SubscriptionExpiresAt *time.Time            `json:"subscription_expires_at,omitempty"`
-	PausedUntil           *time.Time              `json:"paused_until"`
-	SchedulingThreshold   *int                    `json:"scheduling_threshold"`
-	AutoPause             *DppsSeatAutoPauseDTO   `json:"auto_pause,omitempty"`
+	PausedUntil           *time.Time            `json:"paused_until"`
+	SchedulingThreshold   *int                  `json:"scheduling_threshold"`
+	AutoPause             *DppsSeatAutoPauseDTO `json:"auto_pause,omitempty"`
 }
 
 // DppsSeatWindowAutoPauseDTO is the per-window auto-pause projection inside DppsSeatDTO.

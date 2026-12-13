@@ -102,7 +102,7 @@ func TestRetrievePinnedModelPreservesMetadataFilteringAndErrors(t *testing.T) {
 				}
 				require.NoError(t, json.Unmarshal(list.Body.Bytes(), &catalog))
 				require.JSONEq(t, string(catalog.Data[0]), got.Body.String())
-				require.Contains(t, got.Body.String(), `"owned_by":"source-owner"`)
+				require.Contains(t, got.Body.String(), `"owned_by":"openai"`) // DPPS hook
 				require.Contains(t, got.Body.String(), `"created":123`)
 				again := requestModelForTest(h, group, "special-model", list.Header().Get("ETag"))
 				require.Equal(t, http.StatusOK, again.Code)

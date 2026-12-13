@@ -7,9 +7,9 @@ import (
 )
 
 // DppsEventsServedModelsLister returns the model ids GET /v1/models serves a key of
-// the group. The handler layer registers it (it owns the platform fallbacks and
-// allowlist rules); until then the account-derived list is used.
-type DppsEventsServedModelsLister func(ctx context.Context, group *Group) []string
+// the group. The handler layer registers it (it owns the pinned discovery,
+// platform fallbacks and allowlist rules); until then the account-derived list is used.
+type DppsEventsServedModelsLister func(ctx context.Context, group *Group) ([]string, error)
 
 var dppsEventsServedModelsLister atomic.Pointer[DppsEventsServedModelsLister]
 
@@ -53,12 +53,18 @@ func (d *dppsEventsDataSource) GroupModelLists(ctx context.Context) ([]DppsEvent
 		g := groups[i]
 		id := g.ID
 		var models []string
+		unavailable := false
 		if fn := dppsEventsServedModelsLister.Load(); fn != nil {
-			models = (*fn)(ctx, &g)
+			listed, lerr := (*fn)(ctx, &g)
+			if lerr != nil {
+				unavailable = true
+			} else {
+				models = listed
+			}
 		} else {
 			models = d.gateway.GetAvailableModels(ctx, &id, g.Platform)
 		}
-		out = append(out, DppsEventGroupModels{GroupID: g.ID, Name: g.Name, Models: models})
+		out = append(out, DppsEventGroupModels{GroupID: g.ID, Name: g.Name, Models: models, Unavailable: unavailable})
 	}
 	return out, nil
 }

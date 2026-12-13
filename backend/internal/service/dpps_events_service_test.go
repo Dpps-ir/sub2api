@@ -517,6 +517,20 @@ func TestDppsEventsService_ModelsChangedOnlyWhenHashChanges(t *testing.T) {
 
 	h.svc.CheckModels(ctx)
 	require.Len(t, h.outbox.bodies(DppsEventModelsChanged), 2, "no change since: still two")
+
+	// Transient manifest unavailability must keep last-known state instead of emitting a bogus removal.
+	h.data.setGroups(DppsEventGroupModels{GroupID: 1, Name: "g1", Unavailable: true})
+	h.svc.CheckModels(ctx)
+	require.Len(t, h.outbox.bodies(DppsEventModelsChanged), 2, "unavailable group must not publish removals")
+
+	// When the manifest recovers with a new slug, only the genuinely new slug is reported.
+	h.data.setGroups(DppsEventGroupModels{GroupID: 1, Name: "g1", Models: []string{"a", "c", "gpt-6.3-astra"}})
+	h.svc.CheckModels(ctx)
+	recovered := h.outbox.bodies(DppsEventModelsChanged)
+	require.Len(t, recovered, 3)
+	rd := recovered[2]["data"].(map[string]any)
+	require.Equal(t, []any{"gpt-6.3-astra"}, rd["added"])
+	require.Equal(t, []any{}, rd["removed"])
 }
 
 // ---- system and snapshot -------------------------------------------------------
@@ -921,4 +935,126 @@ func TestDppsEventsService_ConfigReadsNeverBlockOnTheDatabase(t *testing.T) {
 	th, ok := h.svc.BalanceWatch(7)
 	require.True(t, ok)
 	require.EqualValues(t, 3, th)
+}
+
+func TestDppsEventsService_UnavailableGroupPreservesModelHashAndSkipsSnapshot(t *testing.T) {
+	h := dppsNewEvtHarness(t, nil, nil, nil)
+	h.configure(t, func(c *DppsEventsWebhookConfig) {
+		c.EventTypes = []string{DppsEventModelsChanged, DppsEventSnapshotDaily}
+		c.SnapshotTimeUTC = "13:00"
+	})
+	h.data.setGroups(DppsEventGroupModels{GroupID: 1, Name: "g", Models: []string{"m1", "gpt-6.3-astra"}})
+	ctx := context.Background()
+
+	h.svc.RunOnce(ctx)
+	require.Len(t, h.outbox.bodies(DppsEventModelsChanged), 1)
+
+	// Upstream failure marks the group Unavailable; prior model state must stay intact.
+	h.data.setGroups(DppsEventGroupModels{GroupID: 1, Name: "g", Unavailable: true})
+	*h.clock = time.Date(2026, 11, 20, 13, 0, 5, 0, time.UTC)
+	h.svc.RunOnce(ctx)
+	require.Len(t, h.outbox.bodies(DppsEventModelsChanged), 1, "unavailable group must not emit model removals")
+	snaps := h.outbox.bodies(DppsEventSnapshotDaily)
+	require.Len(t, snaps, 1)
+	snapData := snaps[0]["data"].(map[string]any)
+	if groups, _ := snapData["groups"].([]any); len(groups) != 0 {
+		t.Fatalf("expected unavailable group omitted from snapshot, got %v", groups)
+	}
+
+	// Recovery with the exact same models must not emit churn; a new model emits only the addition.
+	h.data.setGroups(DppsEventGroupModels{GroupID: 1, Name: "g", Models: []string{"m1", "gpt-6.3-astra"}})
+	*h.clock = h.clock.Add(31 * time.Minute)
+	h.svc.RunOnce(ctx)
+	require.Len(t, h.outbox.bodies(DppsEventModelsChanged), 1)
+
+	h.data.setGroups(DppsEventGroupModels{GroupID: 1, Name: "g", Models: []string{"m1", "gpt-6.3-astra", "gpt-7-nova"}})
+	*h.clock = h.clock.Add(31 * time.Minute)
+	h.svc.RunOnce(ctx)
+	changes := h.outbox.bodies(DppsEventModelsChanged)
+	require.Len(t, changes, 2)
+	diff := changes[1]["data"].(map[string]any)
+	require.Equal(t, []any{"gpt-7-nova"}, diff["added"])
+	require.Empty(t, diff["removed"])
+	require.Equal(t, float64(2), diff["group_revision"])
+}
+
+func TestDppsEventsService_EmitSnapshotPersistsRevisionAndTransientAbsenceAdvances(t *testing.T) {
+	h := dppsNewEvtHarness(t, nil, nil, nil)
+	h.configure(t, func(c *DppsEventsWebhookConfig) {
+		c.EventTypes = []string{DppsEventModelsChanged, DppsEventSnapshotDaily}
+		c.SnapshotTimeUTC = "13:00"
+	})
+	cfg := &DppsEventsWebhookConfig{Enabled: true, EventTypes: []string{DppsEventModelsChanged, DppsEventSnapshotDaily}}
+	ctx := context.Background()
+
+	h.data.setGroups(DppsEventGroupModels{GroupID: 1, Name: "g", Models: []string{"m1", "gpt-6.3-astra"}})
+	h.svc.CheckModels(ctx)
+	ch1 := h.outbox.bodies(DppsEventModelsChanged)
+	require.Len(t, ch1, 1)
+	require.Equal(t, float64(1), ch1[0]["data"].(map[string]any)["group_revision"])
+
+	// Snapshot sees transient removal of gpt-6.3-astra: must emit AND persist rev=2.
+	h.data.setGroups(DppsEventGroupModels{GroupID: 1, Name: "g", Models: []string{"m1"}})
+	h.svc.EmitSnapshot(ctx, cfg)
+	snaps := h.outbox.bodies(DppsEventSnapshotDaily)
+	require.Len(t, snaps, 1)
+	g0 := snaps[0]["data"].(map[string]any)["groups"].([]any)[0].(map[string]any)
+	require.Equal(t, float64(2), g0["group_revision"])
+	require.Equal(t, []any{"m1"}, g0["models"])
+
+	// When gpt-6.3-astra returns before the next CheckModels run, revision must advance to 3 (>2).
+	h.data.setGroups(DppsEventGroupModels{GroupID: 1, Name: "g", Models: []string{"m1", "gpt-6.3-astra"}})
+	h.svc.CheckModels(ctx)
+	ch2 := h.outbox.bodies(DppsEventModelsChanged)
+	require.Len(t, ch2, 2)
+	d2 := ch2[1]["data"].(map[string]any)
+	require.Equal(t, float64(3), d2["group_revision"])
+	require.Equal(t, []any{"gpt-6.3-astra"}, d2["added"])
+}
+
+func TestDppsEventsService_RecreatedGroupIDSameNameContinuesRevision(t *testing.T) {
+	h := dppsNewEvtHarness(t, nil, nil, nil)
+	h.configure(t, func(c *DppsEventsWebhookConfig) {
+		c.EventTypes = []string{DppsEventModelsChanged, DppsEventSnapshotDaily}
+		c.SnapshotTimeUTC = "13:00"
+	})
+	cfg := &DppsEventsWebhookConfig{Enabled: true, EventTypes: []string{DppsEventModelsChanged, DppsEventSnapshotDaily}}
+	ctx := context.Background()
+
+	h.data.setGroups(DppsEventGroupModels{GroupID: 1, Name: "openai-main", Models: []string{"m1"}})
+	h.svc.CheckModels(ctx)
+	ch := h.outbox.bodies(DppsEventModelsChanged)
+	require.Len(t, ch, 1)
+	rev1 := ch[0]["data"].(map[string]any)["group_revision"].(float64)
+	require.Equal(t, float64(1), rev1)
+
+	h.data.setGroups(DppsEventGroupModels{GroupID: 2, Name: "openai-main", Models: []string{"m1", "gpt-6.3-astra"}})
+	h.svc.CheckModels(ctx)
+	ch = h.outbox.bodies(DppsEventModelsChanged)
+	var rev2 float64
+	for _, body := range ch {
+		d := body["data"].(map[string]any)
+		if gid, _ := d["group_id"].(float64); gid == 2 {
+			rev2 = d["group_revision"].(float64)
+		}
+	}
+	require.Greater(t, rev2, rev1, "recreated GroupID with same Name must advance monotonically")
+
+	h.data.setGroups(DppsEventGroupModels{GroupID: 3, Name: "openai-main", Models: []string{"m1", "gpt-6.3-astra", "gpt-7-nova"}})
+	h.svc.EmitSnapshot(ctx, cfg)
+	snaps := h.outbox.bodies(DppsEventSnapshotDaily)
+	require.Len(t, snaps, 1)
+	g0 := snaps[0]["data"].(map[string]any)["groups"].([]any)[0].(map[string]any)
+	require.Equal(t, float64(3), g0["group_id"])
+	require.Greater(t, g0["group_revision"].(float64), rev2)
+	epoch3 := g0["group_epoch"].(float64)
+
+	// Round-15 M1: lower numeric GroupID inheriting the name advances group_epoch monotonically in CheckModels and EmitSnapshot.
+	h.data.setGroups(DppsEventGroupModels{GroupID: 1, Name: "openai-main", Models: []string{"m1", "gpt-6.3-astra", "gpt-7-nova"}})
+	h.svc.CheckModels(ctx)
+	ch = h.outbox.bodies(DppsEventModelsChanged)
+	lastData := ch[len(ch)-1]["data"].(map[string]any)
+	require.Equal(t, float64(1), lastData["group_id"])
+	require.Greater(t, lastData["group_epoch"].(float64), epoch3)
+	require.Greater(t, lastData["group_revision"].(float64), g0["group_revision"].(float64))
 }

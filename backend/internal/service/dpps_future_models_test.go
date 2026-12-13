@@ -1,0 +1,330 @@
+//go:build unit
+
+package service
+
+import (
+	"math/big"
+	"path/filepath"
+	"strconv"
+	"testing"
+
+	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
+	"github.com/stretchr/testify/require"
+)
+
+func exactMicroUSD(usd float64) int64 {
+	r, ok := new(big.Rat).SetString(strconv.FormatFloat(usd, 'f', 12, 64))
+	if !ok {
+		r = new(big.Rat).SetFloat64(usd)
+	}
+	scaled := new(big.Rat).Mul(r, big.NewRat(1_000_000, 1))
+	num := scaled.Num()
+	den := scaled.Denom()
+	q, rem := new(big.Int).QuoRem(num, den, new(big.Int))
+	if new(big.Int).Mul(rem, big.NewInt(2)).Cmp(den) >= 0 {
+		q.Add(q, big.NewInt(1))
+	}
+	return q.Int64()
+}
+
+func TestDppsLookupFutureGPT6PlusPricing(t *testing.T) {
+	custom := &LiteLLMModelPricing{
+		InputCostPerToken:  8e-6,
+		OutputCostPerToken: 40e-6,
+	}
+	pricingData := map[string]*LiteLLMModelPricing{
+		"gpt-6.3-astra": custom,
+	}
+	require.Same(t, custom, dppsLookupFutureGPT6PlusPricing(pricingData, "openai/gpt-6.3-astra-xhigh"))
+	sol := dppsLookupFutureGPT6PlusPricing(pricingData, "gpt-6.4-sol")
+	require.NotNil(t, sol)
+	require.InDelta(t, 2e-6, sol.InputCostPerToken, 1e-12)
+	astra := dppsLookupFutureGPT6PlusPricing(map[string]*LiteLLMModelPricing{}, "gpt-7-astra")
+	require.NotNil(t, astra)
+	require.InDelta(t, 8e-6, astra.InputCostPerToken, 1e-12)
+	// Unknown future family without explicit entry must not silently inherit Astra tariff.
+	require.Nil(t, dppsLookupFutureGPT6PlusPricing(pricingData, "gpt-7-nova"))
+	require.Nil(t, dppsLookupFutureGPT6PlusPricing(pricingData, "gpt-6.2-astra"))
+}
+
+func TestDppsFutureBillingFallbackGuardAndPriorityRate(t *testing.T) {
+	ps := NewPricingService(&config.Config{
+		Pricing: config.PricingConfig{
+			DataDir:      t.TempDir(),
+			FallbackFile: filepath.Join("..", "..", "resources", "model-pricing", "model_prices_and_context_window.json"),
+		},
+	}, nil)
+	bs := NewBillingService(nil, ps)
+
+	// Guard against unknown future family & non-future models in billing fallback.
+	require.Nil(t, dppsFutureBillingFallbackPricing(bs.fallbackPrices, "gpt-7-nova"))
+	require.Nil(t, dppsFutureBillingFallbackPricing(bs.fallbackPrices, "arbitrary-model"))
+	require.Zero(t, openAIModelFastPricingRatio("gpt-7-nova"))
+
+	// Sol uses same published pricing generation across both OpenAI & billing fallback paths.
+	solLitellm := dppsLookupFutureGPT6PlusPricing(map[string]*LiteLLMModelPricing{}, "gpt-6.4-sol")
+	solBill := dppsFutureBillingFallbackPricing(bs.fallbackPrices, "gpt-6.4-sol")
+	require.NotNil(t, solLitellm)
+	require.NotNil(t, solBill)
+	require.InDelta(t, solLitellm.InputCostPerToken, solBill.InputPricePerToken, 1e-12)
+	require.InDelta(t, solLitellm.OutputCostPerToken, solBill.OutputPricePerToken, 1e-12)
+
+	// Preserve explicit CacheCreationPricePerTokenPriority instead of overwriting with base * fastRatio.
+	explicitPricing := &PricingService{}
+	var err error
+	explicitPricing.pricingData, err = explicitPricing.parsePricingData([]byte(`{"gpt-6.3-astra":{"litellm_provider":"openai","input_cost_per_token":0.000008,"output_cost_per_token":0.00004,"cache_creation_input_token_cost":0.00001,"cache_creation_input_token_cost_priority":0.000033}}`))
+	require.NoError(t, err)
+	explicitBS := NewBillingService(&config.Config{}, explicitPricing)
+	gotParsed, err := explicitBS.GetModelPricing("gpt-6.3-astra")
+	require.NoError(t, err)
+	require.InDelta(t, 33e-6, gotParsed.CacheCreationPricePerTokenPriority, 1e-12)
+
+	// Billing fallback map entry also preserves explicit priority rate when PricingService lacks the model.
+	fbBS := NewBillingService(nil, nil)
+	fbBS.fallbackPrices["gpt-6.4-astra"] = &ModelPricing{
+		InputPricePerToken:                 8e-6,
+		OutputPricePerToken:                40e-6,
+		CacheCreationPricePerToken:         10e-6,
+		CacheCreationPricePerTokenPriority: 33e-6,
+		CacheCreationPriceExplicit:         true,
+	}
+	gotFallback, err := fbBS.GetModelPricing("gpt-6.4-astra")
+	require.NoError(t, err)
+	require.InDelta(t, 33e-6, gotFallback.CacheCreationPricePerTokenPriority, 1e-12)
+
+	// Explicit zero cache write must stay zero across priority/fast tier even when priority cache price was non-zero.
+	zeroPricing := &PricingService{}
+	zeroPricing.pricingData, err = zeroPricing.parsePricingData([]byte(`{"gpt-6.3-astra":{"litellm_provider":"openai","input_cost_per_token":0.000008,"output_cost_per_token":0.00004,"cache_creation_input_token_cost":0,"cache_creation_input_token_cost_priority":0.000005}}`))
+	require.NoError(t, err)
+	zeroBS := NewBillingService(&config.Config{}, zeroPricing)
+	for _, tier := range []string{"", "fast", "priority"} {
+		cost, cerr := zeroBS.CalculateCostWithServiceTier("openai/gpt-6.3-astra-max", UsageTokens{CacheCreationTokens: 300000}, 1, tier)
+		require.NoError(t, cerr)
+		require.Zero(t, cost.CacheCreationCost)
+	}
+}
+
+func TestDppsFutureGPT6PlusEndToEndRoutingAndBilling(t *testing.T) {
+	t.Run("normalization and G-16 max effort preservation", func(t *testing.T) {
+		require.Equal(t, "gpt-6.3-astra", normalizeKnownOpenAICodexModel("openai/gpt-6.3-astra-xhigh"))
+		require.Equal(t, "gpt-7-nova", normalizeKnownOpenAICodexModel("gpt-7-nova-max"))
+		require.Equal(t, "gpt-6.3-astra", normalizeCodexModel("openai/gpt-6.3-astra-xhigh"))
+		require.True(t, isOpenAIGPT6Model("gpt-6.3-astra"))
+		require.True(t, isOpenAIGPT6Model("gpt-7-nova"))
+		require.True(t, supportsOpenAIReasoningEffortMax("gpt-6.3-astra"))
+		require.True(t, supportsOpenAIReasoningEffortMax("gpt-7-nova"))
+		require.Equal(t, "max", normalizeOpenAIReasoningEffortForModel("max", "gpt-6.3-astra"))
+		require.Equal(t, "max", normalizeOpenAIReasoningEffortForModel("max", "gpt-7-nova"))
+		require.True(t, openai.RequiresResponsesForToolCalls("gpt-6.3-astra"))
+		require.True(t, openai.RequiresResponsesForToolCalls("gpt-7-astra"))
+		require.True(t, shouldAutoInjectPromptCacheKeyForCompat("gpt-6.3-astra"))
+		require.True(t, shouldAutoInjectPromptCacheKeyForCompat("gpt-7-astra"))
+
+		require.Equal(t, "gpt-6.3-astra", NormalizeOpenAICompatRequestedModel("gpt-6.3-astra-max"))
+		req := &apicompat.AnthropicRequest{Model: "gpt-6.3-astra-max"}
+		applyOpenAICompatModelNormalization(req)
+		require.Equal(t, "gpt-6.3-astra", req.Model)
+		require.NotNil(t, req.OutputConfig)
+		require.Equal(t, "max", req.OutputConfig.Effort)
+
+		oauthAcc := &Account{Platform: PlatformOpenAI, Type: AccountTypeOAuth}
+		require.True(t, openAISubscriptionLongContextExempt(oauthAcc, &OpenAIForwardResult{UpstreamModel: "gpt-6.3-astra"}))
+		require.True(t, openAISubscriptionLongContextExempt(oauthAcc, &OpenAIForwardResult{UpstreamModel: "gpt-7-astra"}))
+		require.False(t, openAISubscriptionLongContextExempt(oauthAcc, &OpenAIForwardResult{UpstreamModel: "gpt-7-nova"}))
+	})
+
+	t.Run("sampling and effort validation", func(t *testing.T) {
+		body := []byte(`{"model":"gpt-6.3-astra","temperature":0.7,"top_p":0.9,"reasoning":{"effort":"high"}}`)
+		out, changed, err := normalizeGPT6ResponsesSampling(body, "gpt-6.3-astra")
+		require.NoError(t, err)
+		require.True(t, changed)
+		require.NotContains(t, string(out), "temperature")
+		require.NotContains(t, string(out), "top_p")
+
+		require.Error(t, validateGPT61RawEffort([]byte(`{"model":"gpt-6.3-astra","reasoning":{"effort":"none"}}`), "gpt-6.3-astra"))
+		require.Error(t, validateGPT61RawEffort([]byte(`{"model":"gpt-6.3-astra","reasoning":{"effort":"minimal"}}`), "gpt-6.3-astra"))
+		require.Error(t, validateGPT61RawEffort([]byte(`{"model":"gpt-6.3-astra","reasoning":{"effort":"ultra"}}`), "gpt-6.3-astra"))
+		require.Error(t, validateGPT61RawEffort([]byte(`{"model":"gpt-6.3-astra","reasoning_effort":"persistent"}`), "gpt-6.3-astra"))
+		require.Error(t, validateGPT61RawEffort([]byte(`{"model":"gpt-6.3-astra-ultra"}`), "gpt-6.3-astra-ultra"))
+		require.Error(t, validateGPT61RawEffort([]byte(`{"model":"gpt-6.3-astra-ultra"}`), "gpt-6.3-astra"))
+		require.Error(t, validateGPT61RawEffort([]byte(`{"model":"gpt-6.3-astra-ultra-2026-04-01"}`), "gpt-6.3-astra"))
+		require.Error(t, validateGPT61RawEffort([]byte(`{"model":"gpt-6.3-astra-none-2026-04-01"}`), "gpt-6.3-astra"))
+		require.Error(t, validateGPT61RawEffort([]byte(`{"model":"gpt-6.3-astra-ultra-unknown"}`), "gpt-6.3-unknown"))
+		require.Error(t, validateGPT61RawEffort([]byte(`{"model":"gpt-6.3-unknown-persistent"}`), "gpt-6.3-unknown"))
+		require.Error(t, validateGPT61RawEffort([]byte(`{"model":"gpt-6.3-astra-none-foo"}`), "gpt-6.3-astra-none-foo"))
+		require.Error(t, validateGPT61RawEffort([]byte(`{"model":"gpt-6.3-none-astra"}`), "gpt-6.3-none-astra"))
+		require.Error(t, validateGPT61RawEffort([]byte(`{"model":"gpt-6.3-terra-astra-none"}`), "gpt-6.3-terra-astra-none"))
+		require.Error(t, validateGPT61RawEffort([]byte(`{"model":"gpt-7-nova","output_config":{"effort":"ultra"}}`), "gpt-7-nova"))
+		require.NoError(t, validateGPT61RawEffort([]byte(`{"model":"gpt-6.3-astra","reasoning":{"effort":"max"}}`), "gpt-6.3-astra"))
+
+		// Round-8 Finding 7: service entry point preserves raw spelling and applies GPT-6+ checks before legacy handlers.
+		require.Error(t, validateGPT61RawEffort([]byte(`{"model":"gpt-7_nova","reasoning":{"effort":"high"}}`), "gpt-7-nova"))
+		require.Error(t, validateGPT61RawEffort([]byte(`{"model":"openai/gpt-7_nova","reasoning":{"effort":"high"}}`), "gpt-7-nova"))
+		require.Error(t, validateGPT61RawEffort([]byte(`{"model":"gpt-6.2_astra","reasoning":{"effort":"high"}}`), "gpt-6.2-astra"))
+		require.Error(t, validateGPT61RawEffort([]byte(`{"model":"gpt-6.2-nova.preview","reasoning":{"effort":"high"}}`), "gpt-6.2-nova.preview"))
+		require.Error(t, validateGPT61RawEffort([]byte(`{"model":"gpt-6.2-nova.preview","reasoning":{"effort":"high"}}`), "gpt-6.2-nova"))
+		require.Error(t, validateGPT61RawEffort([]byte(`{"model":"gpt-6.2-unknown","reasoning":{"effort":"high"}}`), "gpt-6.2-unknown"))
+		require.Error(t, validateGPT61RawEffort([]byte(`{"model":"gpt-6.2-terra-astra","reasoning":{"effort":"high"}}`), "gpt-6.2-terra-astra"))
+		require.Error(t, validateGPT61RawEffort([]byte(`{"model":"gpt-6.2-codex-auto","reasoning":{"effort":"high"}}`), "gpt-6.2-codex-auto"))
+		require.Error(t, validateGPT61RawEffort([]byte(`{"model":"gpt-6.2-nova","reasoning":{"effort":"persistent"}}`), "gpt-6.2-nova"))
+		require.Error(t, validateGPT61RawEffort([]byte(`{"model":"gpt-6.2-nova","reasoning_effort":"ultra"}`), "gpt-6.2-nova"))
+		require.NoError(t, validateGPT61RawEffort([]byte(`{"model":"gpt-6.2-nova","reasoning":{"effort":"high"}}`), "gpt-6.2-nova"))
+		require.NoError(t, validateGPT61RawEffort([]byte(`{"model":"gpt-7-nova_v2","reasoning":{"effort":"high"}}`), "gpt-7-nova-v2"))
+
+		// Round-9 Finding 6, 7 & 8: duplicate JSON keys, .0 minor versions, independent legacy restrictions,
+		// G-04 redacted error strings, and date-qualified compat effort extraction.
+		require.NoError(t, validateGPT61RawEffort([]byte(`{"model":"gpt-6.0-luna","reasoning":{"effort":"high"}}`), "gpt-6.0-luna"))
+		require.NoError(t, validateGPT61RawEffort([]byte(`{"model":"gpt-7.0-nova","reasoning":{"effort":"high"}}`), "gpt-7.0-nova"))
+		require.Error(t, validateGPT61RawEffort([]byte(`{"model":"gpt-6-astra-minimal","reasoning":{"effort":"high"}}`), "gpt-7-nova"))
+		require.Error(t, validateGPT61RawEffort([]byte(`{"model":"gpt-6-astra-minimal","reasoning":{"effort":"high"}}`), "gpt-6-sol"))
+		require.Error(t, validateGPT61RawEffort([]byte(`{"model":"gpt-6.1-sol-none","reasoning":{"effort":"high"}}`), "gpt-7-nova"))
+		require.NoError(t, validateGPT61RawEffort([]byte(`{"model":"gpt-6.1-sol-none"}`), "gpt-6-sol"))
+
+		for _, dupBody := range []string{
+			`{"model":"gpt-6.3-astra","reasoning":{"effort":"high","effort":"ultra"}}`,
+			`{"model":"gpt-6.3-astra","reasoning":{"effort":"high"},"reasoning":{"effort":"none"}}`,
+			`{"model":"gpt-6.3-astra","reasoning_effort":"high","Reasoning_Effort":"ultra"}`,
+			`{"model":"gpt-6.3-astra","model":"gpt-6.3-astra-ultra"}`,
+			`{"model":"gpt-6.3-astra","output_config":{"effort":"high","effort":"none"}}`,
+		} {
+			require.Error(t, validateGPT61RawEffort([]byte(dupBody), "gpt-6.3-astra"), dupBody)
+		}
+
+		reqDateMax := &apicompat.AnthropicRequest{Model: "gpt-6.3-astra-2026-08-01-max"}
+		applyOpenAICompatModelNormalization(reqDateMax)
+		require.Equal(t, "gpt-6.3-astra", reqDateMax.Model)
+		require.NotNil(t, reqDateMax.OutputConfig)
+		require.Equal(t, "max", reqDateMax.OutputConfig.Effort)
+
+		reqDateOnly := &apicompat.AnthropicRequest{Model: "gpt-6.3-astra-2026-08-01"}
+		applyOpenAICompatModelNormalization(reqDateOnly)
+		require.Equal(t, "gpt-6.3-astra", reqDateOnly.Model)
+		require.Nil(t, reqDateOnly.OutputConfig)
+
+		reqCompactMax := &apicompat.AnthropicRequest{Model: "gpt-6.3-astra-max-openai-compact"}
+		applyOpenAICompatModelNormalization(reqCompactMax)
+		require.Equal(t, "gpt-6.3-astra", reqCompactMax.Model)
+		require.NotNil(t, reqCompactMax.OutputConfig)
+		require.Equal(t, "max", reqCompactMax.OutputConfig.Effort)
+
+		reqDateExplicit := &apicompat.AnthropicRequest{
+			Model:        "gpt-6.3-astra-2026-08-01-max",
+			OutputConfig: &apicompat.AnthropicOutputConfig{Effort: "low"},
+		}
+		applyOpenAICompatModelNormalization(reqDateExplicit)
+		require.Equal(t, "gpt-6.3-astra", reqDateExplicit.Model)
+		require.NotNil(t, reqDateExplicit.OutputConfig)
+		require.Equal(t, "low", reqDateExplicit.OutputConfig.Effort)
+
+		// Round-10 Findings 6, 7 & 8 (G-16, D-240): Unicode simple case folding (\u017F) in both member
+		// orders, unapproved legacy Sol rejection, and shared date/effort compat normalization.
+		for _, unicodeFoldBody := range []string{
+			`{"model":"gpt-6.3-astra","reasoning":{"effort":"high"},"rea\u017Foning":{"effort":"ultra"}}`,
+			`{"model":"gpt-6.3-astra","rea\u017Foning":{"effort":"ultra"},"reasoning":{"effort":"high"}}`,
+			`{"model":"gpt-6.3-astra","reasoning_effort":"high","rea\u017Foning_effort":"ultra"}`,
+			`{"model":"gpt-6.3-astra","rea\u017Foning_effort":"ultra","reasoning_effort":"high"}`,
+			`{"model":"gpt-6.3-astra","rea\u017Foning":{"effort":"ultra"}}`,
+			`{"model":"gpt-6.3-astra","rea\u017Foning":{"effort":"none"}}`,
+		} {
+			require.Error(t, validateGPT61RawEffort([]byte(unicodeFoldBody), "gpt-6.3-astra"), unicodeFoldBody)
+		}
+		require.Error(t, validateGPT61RawEffort([]byte(`{"model":"gpt-6-preview-sol-none","reasoning":{"effort":"high"}}`), "gpt-6-sol"))
+		require.Error(t, validateGPT61RawEffort([]byte(`{"model":"gpt-6-preview-sol","reasoning":{"effort":"none"}}`), "gpt-6-sol"))
+		require.Error(t, validateGPT61RawEffort([]byte(`{"model":"gpt-6-sol-minimal","reasoning":{"effort":"high"}}`), "gpt-6-sol"))
+		require.NoError(t, validateGPT61RawEffort([]byte(`{"model":"gpt-6-sol","reasoning":{"effort":"minimal"}}`), "gpt-6-sol"))
+		require.NoError(t, validateGPT61RawEffort([]byte(`{"model":"gpt-6-sol","reasoning":{"effort":"none"}}`), "gpt-6-sol"))
+		require.Error(t, validateGPT61RawEffort([]byte(`{"model":"my-alias","reasoning":{"effort":"minimal"}}`), "gpt-6.1-sol"))
+		for _, fx := range []struct{ raw, wantBase string }{
+			{"gpt-6.3-astra-2026-08-01-max", "gpt-6.3-astra"},
+			{"gpt-6.3-astra-max-2026-08-01", "gpt-6.3-astra"},
+			{"gpt-7.0-nova-2026-09-01-max", "gpt-7.0-nova"},
+		} {
+			reqFx := &apicompat.AnthropicRequest{Model: fx.raw}
+			applyOpenAICompatModelNormalization(reqFx)
+			require.Equal(t, fx.wantBase, reqFx.Model, fx.raw)
+			require.NotNil(t, reqFx.OutputConfig, fx.raw)
+			require.Equal(t, "max", reqFx.OutputConfig.Effort, fx.raw)
+		}
+	})
+
+	t.Run("embedded pricing and exact micro-USD settlement calculations", func(t *testing.T) {
+		ps := NewPricingService(&config.Config{
+			Pricing: config.PricingConfig{
+				DataDir:      t.TempDir(),
+				FallbackFile: filepath.Join("..", "..", "resources", "model-pricing", "model_prices_and_context_window.json"),
+			},
+		}, nil)
+		require.NoError(t, ps.useFallbackPricing())
+		bs := NewBillingService(nil, ps)
+
+		for _, model := range []string{"gpt-6.3-astra", "gpt-7-astra"} {
+			// Exact integer settlement check (G-03) below 272k long-context threshold:
+			// 50k input ($0.40) + 50k output ($2.00) + 50k cache write ($0.50) + 50k cache read ($0.02) = $2.92 (2,920,000 micro-USD).
+			baseCost, err := bs.CalculateCostWithServiceTier(model, UsageTokens{
+				InputTokens:         50_000,
+				OutputTokens:        50_000,
+				CacheCreationTokens: 50_000,
+				CacheReadTokens:     50_000,
+			}, 1, "")
+			require.NoError(t, err, model)
+			require.False(t, baseCost.LongContextBillingApplied, model)
+			require.Equal(t, int64(400_000), exactMicroUSD(baseCost.InputCost), model)
+			require.Equal(t, int64(2_000_000), exactMicroUSD(baseCost.OutputCost), model)
+			require.Equal(t, int64(500_000), exactMicroUSD(baseCost.CacheCreationCost), model)
+			require.Equal(t, int64(20_000), exactMicroUSD(baseCost.CacheReadCost), model)
+			require.Equal(t, int64(2_920_000), exactMicroUSD(baseCost.TotalCost), model)
+
+			// Priority tier (2x base/cache_write/cache_read): 50k each -> $0.80 + $4.00 + $1.00 + $0.04 = $5.84 (5,840,000 micro-USD).
+			prioCost, err := bs.CalculateCostWithServiceTier(model, UsageTokens{
+				InputTokens:         50_000,
+				OutputTokens:        50_000,
+				CacheCreationTokens: 50_000,
+				CacheReadTokens:     50_000,
+			}, 1, "priority")
+			require.NoError(t, err, model)
+			require.False(t, prioCost.LongContextBillingApplied, model)
+			require.Equal(t, int64(800_000), exactMicroUSD(prioCost.InputCost), model)
+			require.Equal(t, int64(4_000_000), exactMicroUSD(prioCost.OutputCost), model)
+			require.Equal(t, int64(1_000_000), exactMicroUSD(prioCost.CacheCreationCost), model)
+			require.Equal(t, int64(40_000), exactMicroUSD(prioCost.CacheReadCost), model)
+			require.Equal(t, int64(5_840_000), exactMicroUSD(prioCost.TotalCost), model)
+
+			// Exact OpenAI exclusive long-context boundary (totalInputTokens > 272,000):
+			// At 272,000 input + 1,000 output -> base rate (no long-context multiplier).
+			atBoundaryCost, err := bs.CalculateCostWithServiceTier(model, UsageTokens{
+				InputTokens:  272_000,
+				OutputTokens: 1_000,
+			}, 1, "")
+			require.NoError(t, err, model)
+			require.False(t, atBoundaryCost.LongContextBillingApplied, model)
+			require.Equal(t, int64(2_176_000), exactMicroUSD(atBoundaryCost.InputCost), model)
+			require.Equal(t, int64(40_000), exactMicroUSD(atBoundaryCost.OutputCost), model)
+			require.Equal(t, int64(2_216_000), exactMicroUSD(atBoundaryCost.TotalCost), model)
+
+			// At 272,001 input + 1,000 output -> 2x input ($16/1M) & 1.5x output ($60/1M).
+			overBoundaryCost, err := bs.CalculateCostWithServiceTier(model, UsageTokens{
+				InputTokens:  272_001,
+				OutputTokens: 1_000,
+			}, 1, "")
+			require.NoError(t, err, model)
+			require.True(t, overBoundaryCost.LongContextBillingApplied, model)
+			require.Equal(t, int64(4_352_016), exactMicroUSD(overBoundaryCost.InputCost), model)
+			require.Equal(t, int64(60_000), exactMicroUSD(overBoundaryCost.OutputCost), model)
+			require.Equal(t, int64(4_412_016), exactMicroUSD(overBoundaryCost.TotalCost), model)
+
+			// Long context well past threshold (300,000 input + 100,000 output): 2x input ($16/1M) & 1.5x output ($60/1M).
+			lcCost, err := bs.CalculateCostWithServiceTier(model, UsageTokens{
+				InputTokens:  300_000,
+				OutputTokens: 100_000,
+			}, 1, "")
+			require.NoError(t, err, model)
+			require.True(t, lcCost.LongContextBillingApplied, model)
+			require.Equal(t, int64(4_800_000), exactMicroUSD(lcCost.InputCost), model)
+			require.Equal(t, int64(6_000_000), exactMicroUSD(lcCost.OutputCost), model)
+			require.Equal(t, int64(10_800_000), exactMicroUSD(lcCost.TotalCost), model)
+		}
+		require.Equal(t, "0.177.3", codexCLIVersion)
+	})
+}

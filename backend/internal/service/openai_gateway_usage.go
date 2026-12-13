@@ -583,7 +583,7 @@ func openAISubscriptionLongContextExempt(account *Account, result *OpenAIForward
 	if model == "" {
 		model = result.Model
 	}
-	return openai.GPT62ModelID(model) != "" || openai.IsGPT61SolModelSpelling(model) || openai.IsGPT61TerraModelSpelling(model)
+	return openai.GPT62ModelID(model) != "" || openai.IsGPT61SolModelSpelling(model) || openai.IsGPT61TerraModelSpelling(model) || openai.DppsFutureGPT6PlusKnownFamily(model) != "" // DPPS hook
 }
 
 func (s *OpenAIGatewayService) calculateOpenAIRecordUsageCost(

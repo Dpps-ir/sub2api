@@ -22,10 +22,10 @@ type dppsSeatTestRepo struct {
 	getGroupFn     func(ctx context.Context, name string) (*Group, error)
 	setGroupsFn    func(ctx context.Context, accountID int64, groupNames []string, validateGroup func(*Group) error) (*DppsSetSeatGroupsResult, error)
 	getUsageFn     func(ctx context.Context, accountID int64, since, until time.Time) ([]DppsUsageItem, error)
-	setCallCount      int
-	thresholdCalls    []dppsThresholdCall
-	setAutoPauseFn    func(ctx context.Context, accountID int64, patch DppsSeatAutoPausePatch) (*Account, bool, error)
-	clearLegacyFn     func(ctx context.Context) ([]int64, error)
+	setCallCount   int
+	thresholdCalls []dppsThresholdCall
+	setAutoPauseFn func(ctx context.Context, accountID int64, patch DppsSeatAutoPausePatch) (*Account, bool, error)
+	clearLegacyFn  func(ctx context.Context) ([]int64, error)
 }
 
 func (r *dppsSeatTestRepo) ListOpenAIOAuthSeats(ctx context.Context) ([]Account, error) {

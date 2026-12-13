@@ -74,11 +74,11 @@ func TestDppsSeatAutoPause_ComputePerWindowAndLivePause(t *testing.T) {
 		Platform: PlatformOpenAI,
 		Type:     AccountTypeOAuth,
 		Extra: map[string]any{
-			"codex_5h_used_percent":   0.0,
-			"codex_5h_reset_at":       reset5h.Format(time.RFC3339),
-			"codex_7d_used_percent":   90.0,
-			"codex_7d_reset_at":       reset7d.Format(time.RFC3339),
-			"codex_usage_updated_at":  now.Add(-2 * time.Minute).Format(time.RFC3339),
+			"codex_5h_used_percent":  0.0,
+			"codex_5h_reset_at":      reset5h.Format(time.RFC3339),
+			"codex_7d_used_percent":  90.0,
+			"codex_7d_reset_at":      reset7d.Format(time.RFC3339),
+			"codex_usage_updated_at": now.Add(-2 * time.Minute).Format(time.RFC3339),
 		},
 	}
 	ap, pu := dppsComputeSeatAutoPause(acc2, defaults, now)

@@ -103,7 +103,22 @@ Backend, other:
 | `internal/service/api_key_service.go` | 1 | `DppsEmitKeyUpdated` |
 | `internal/service/openai_gateway_usage.go` | 1 | `DppsEmitSeatUsageFromExtra` |
 | `internal/service/ops_alert_evaluator_service.go` | 2 | `DppsEmitAlertFromEvent` (fired, resolved) |
-| `internal/service/pricing_service.go` | 4 | `dppsOldPricing := s.pricingData` and `s.dppsPricesCustomReloaded(...)` in `reloadCustomPricingLayers`; the same pair with `s.dppsPricesLoaded(...)` in `loadPricingData` |
+| `internal/service/pricing_service.go` | 5 | `dppsOldPricing := s.pricingData` and `s.dppsPricesCustomReloaded(...)` in `reloadCustomPricingLayers`; the same pair with `s.dppsPricesLoaded(...)` in `loadPricingData`; `dppsLookupFutureGPT6PlusPricing` for GPT-6.3+ |
+| `internal/pkg/openai/constants.go` | 4 | `gpt-6.3-astra` in `DefaultModels`; `DppsFutureGPT6PlusBaseInstructions`, `DppsIsFutureGPT6PlusModel` in `RequiresResponsesForToolCalls`, `DppsValidateFutureGPT6PlusReasoningEffort` |
+| `internal/pkg/apicompat/anthropic_to_responses.go` | 1 | `openai.DppsIsFutureGPT6PlusModel` preserves `max` effort |
+| `internal/service/openai_model_alias.go` | 2 | `DppsFutureGPT6PlusBaseID` in `normalizeKnownOpenAICodexModel`, `DppsIsFutureGPT6PlusModel` in `isOpenAIGPT6Model` |
+| `internal/service/openai_gateway_request_body.go` | 2 | `DppsIsFutureGPT6PlusModel` in `normalizeGPT6ResponsesSampling`, `dppsValidateFutureGPT6PlusRawRequest` in `validateGPT61RawEffort` |
+| `internal/service/openai_compat_model.go` | 2 | `DppsFutureGPT6PlusBaseID` and `DppsIsFutureGPT6PlusModel` in compat normalization |
+| `internal/service/openai_compat_prompt_cache_key.go` | 1 | `DppsIsFutureGPT6PlusModel` in `shouldAutoInjectPromptCacheKeyForCompat` |
+| `internal/service/openai_gateway_messages_chat_fallback.go` | 1 | `DppsIsFutureGPT6PlusModel` drops sampling fields |
+| `internal/service/openai_gateway_responses_chat_fallback.go` | 1 | `DppsIsFutureGPT6PlusModel` drops sampling fields |
+| `internal/service/openai_gateway_usage.go` | 1 | `DppsFutureGPT6PlusKnownFamily` in `openAISubscriptionLongContextExempt` |
+| `internal/service/openai_codex_model_metadata.go` | 1 | `DppsIsFutureGPT6PlusModel` applies official Codex defaults |
+| `internal/service/billing_service.go` | 5 | `dppsFutureBillingFallbackPricing`, `dppsApplyFutureCacheCreationPriorityPolicy`, + `DppsFutureGPT6PlusKnownFamily` cache premium and fast ratio |
+| `internal/service/openai_gateway_service.go` | 1 | `codexCLIVersion = "0.177.3"` |
+| `internal/handler/gateway_handler.go` | 2 | `dppsPinnedOpenAIModelsHTTP` serves pinned OpenAI `/v1/models` freshness, constant `owned_by: "openai"` projection, completeness `X-Models-Authoritative`, and ETag handling; `dppsMergeLiveOpenAIModelsHTTP` merges live Codex manifest slugs into OpenAI `/v1/models` and sets `X-Models-Authoritative` |
+| `internal/handler/openai_models_handler_test.go` | 3 (changed) | Pinned OpenAI `/v1/models` tests assert constant `"owned_by":"openai"` projection instead of arbitrary upstream `owned_by` |
+| `internal/handler/gateway_models_retrieve_test.go` | 1 (changed) | Pinned OpenAI `/v1/models/:model` retrieve test asserts `"owned_by":"openai"` projection |
 | `internal/service/openai_account_scheduler.go` | 1 | `s.dppsWaitForStickySlot(...)` in `selectBySessionHash`, right after the first sticky slot attempt (our `dpps_sticky_escape.go`): when the sticky account is full only because its slots are taken (the `concurrency_full` escape), the request first waits for the slot, bounded by `min(gateway.openai_scheduler.dpps_sticky_busy_wait_ms, gateway.scheduling.sticky_session_wait_timeout)` and only while the account's wait queue (`sticky_session_max_waiting`) has room, and returns the acquired slot into upstream's own acquired branch; on no room, timeout or cancel it returns the result unchanged and upstream escapes as before. TTFT and error-rate escapes are untouched. One line. |
 | `internal/config/config.go` | 2 | the field `DppsStickyBusyWaitMs` (`gateway.openai_scheduler.dpps_sticky_busy_wait_ms`, ms) in `GatewayOpenAISchedulerConfig` and its `viper.SetDefault(..., 3000)`. Default 3000: a request whose sticky seat is busy waits at most 3 s for it, then escapes as upstream does. `0` (or a negative value) means no wait, the upstream behaviour. Never above `sticky_session_wait_timeout`. Env: `GATEWAY_OPENAI_SCHEDULER_DPPS_STICKY_BUSY_WAIT_MS`. |
 | `internal/service/setting_update.go` | 2 (changed, not added) | `s.dppsSetMultiple(ctx, updates)` replaces `s.settingRepo.SetMultiple(ctx, updates)` in the two update paths |
