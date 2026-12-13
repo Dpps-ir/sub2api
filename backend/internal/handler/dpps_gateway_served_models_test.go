@@ -42,8 +42,7 @@ func dppsSetCacheEntryForSvcForTest(key dppsLiveModelsCacheKey, svc *service.Ope
 	}
 	if svc != nil && accountID > 0 {
 		ent.svc = weak.Make(svc)
-		ent.cacheID = svc.DppsCatalogCacheID()
-		ent.accountFetchSeqs = map[int64]uint64{accountID: 1}
+		ent.provs = []service.DppsCatalogProvenance{svc.DppsTestCatalogProvenance(accountID, 1)}
 	}
 	dppsLiveOpenAIModelsCache.entries[key] = ent
 	dppsLiveOpenAIModelsCache.Unlock()
@@ -2822,10 +2821,142 @@ func TestDppsPinnedOpenAIModelsHTTP_AmbiguousCaseFoldedKeysAndNilService(t *test
 			context.Background(),
 			nonOpenAIKey,
 			service.PlatformAnthropic,
-			[]string{"gpt-6.3-astra", "gpt-seat-6.3", "seat", "https://evil.example/v1/model"},
+			[]string{"gpt-6.3-astra", "gpt-seat-6.3", "gpt_seat_preview", "seat", "https://evil.example/v1/model"},
 		)
 		require.True(t, auth)
 		require.Equal(t, []string{"gpt-6.3-astra"}, merged)
+	})
+
+	t.Run("underscore_delimited_g17_slugs_blocked_and_shadow_sibling_rejection_invalidates_group_cache", func(t *testing.T) {
+		for _, bad := range []string{"gpt_seat_preview", "gpt_seats_1", "gpt_nsin_1", "gpt_yeta_1", "gpt_arvan_1"} {
+			require.False(t, service.DppsIsSafeModelID(bad), "must reject %q", bad)
+		}
+		require.True(t, service.DppsIsSafeModelID("gpt-6.3_astra"))
+		require.True(t, service.DppsIsSafeModelID("gpt-6.3-unseated"))
+
+		// Public GET /v1/models pinned path filters gpt_seat_preview while keeping gpt-6.3_astra and gpt-6.3-unseated.
+		pinnedAcc := newPinnedCodexAccount(809, service.StatusActive, true, false)
+		pinnedGrp := &service.Group{
+			ID:                        809,
+			Platform:                  service.PlatformOpenAI,
+			CodexModelsManifestConfig: service.GroupCodexModelsManifestConfig{Enabled: true, AccountIDs: []int64{809}},
+		}
+		pinnedUp := &codexModelsPinnedHTTPUpstream{
+			bodies: map[int64]string{809: `{"object":"list","data":[{"id":"gpt-6.3_astra"},{"id":"gpt-6.3-unseated"},{"id":"gpt_seat_preview"}]}`},
+		}
+		hPinned := &GatewayHandler{openAIGatewayService: dppsNewCustomPinnedOpenAISvc([]service.Account{pinnedAcc}, pinnedUp), maxAccountSwitches: 3}
+		wP := httptest.NewRecorder()
+		cP, _ := gin.CreateTestContext(wP)
+		cP.Request = httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+		cP.Set(string(middleware2.ContextKeyAPIKey), &service.APIKey{GroupID: &pinnedGrp.ID, Group: pinnedGrp})
+		hPinned.Models(cP)
+		require.Equal(t, http.StatusOK, wP.Code)
+		require.Equal(t, "false", wP.Header().Get("X-Models-Authoritative"))
+		require.Contains(t, wP.Body.String(), `"gpt-6.3_astra"`)
+		require.Contains(t, wP.Body.String(), `"gpt-6.3-unseated"`)
+		require.NotContains(t, wP.Body.String(), "gpt_seat_preview")
+
+		// Unpinned shadow sibling rejection (403 on shadowB shares parentID with shadowA) invalidates groupA cache before 503.
+		parentID := int64(810)
+		parentSeat := newPinnedCodexAccount(parentID, service.StatusActive, true, false)
+		parentSeat.Type = service.AccountTypeOAuth
+		parentSeat.Credentials = map[string]any{"access_token": "tok-shadow-parent", "chatgpt_account_id": "acct-shadow-parent"}
+		shadowA := newPinnedCodexAccount(811, service.StatusActive, true, false)
+		shadowA.Type = service.AccountTypeOAuth
+		shadowA.ParentAccountID = &parentID
+		shadowA.Credentials = map[string]any{}
+		shadowB := newPinnedCodexAccount(812, service.StatusActive, true, false)
+		shadowB.Type = service.AccountTypeOAuth
+		shadowB.ParentAccountID = &parentID
+		shadowB.Credentials = map[string]any{}
+		grpA := &service.Group{ID: 811, Platform: service.PlatformOpenAI}
+		grpAKey := dppsLiveModelsKeyForGroup(grpA)
+		t.Cleanup(func() { dppsDeleteCacheEntryForTest(grpAKey) })
+
+		var mode atomic.Int32 // 0=ok clean retired, 1=403, 2=503, 3=underscore g17 partial
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch mode.Load() {
+			case 1:
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = w.Write([]byte(`{"error":{"message":"forbidden"}}`))
+			case 2:
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = w.Write([]byte(`{"error":{"message":"unavailable"}}`))
+			case 3:
+				_, _ = w.Write([]byte(`{"models":[{"slug":"gpt-6.3-astra"},{"slug":"gpt_seat_preview"}]}`))
+			default:
+				_, _ = w.Write([]byte(`{"models":[{"slug":"gpt-6.3-retired-shadow"}]}`))
+			}
+		}))
+		defer srv.Close()
+		t.Setenv("SUB2API_TEST_CHATGPT_BASE_URL", srv.URL)
+
+		var clockUnix atomic.Int64
+		baseTime := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+		clockUnix.Store(baseTime.UnixNano())
+		repo := &dppsDelegatedTestRepo{
+			codexModelsFailoverAccountRepo: codexModelsFailoverAccountRepo{accounts: []service.Account{shadowA}},
+			byID: map[int64]service.Account{
+				parentID:   parentSeat,
+				shadowA.ID: shadowA,
+				shadowB.ID: shadowB,
+			},
+		}
+		og := service.NewOpenAIGatewayService(repo, nil, nil, nil, nil, nil, nil, &config.Config{RunMode: config.RunModeSimple}, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+		og.DppsSetCatalogCacheNow(func() time.Time { return time.Unix(0, clockUnix.Load()) })
+		h := &GatewayHandler{
+			gatewayService:       service.NewGatewayService(&gatewayModelsAccountRepoStub{byGroup: map[int64][]service.Account{grpA.ID: {shadowA}}}, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil),
+			openAIGatewayService: og,
+			maxAccountSwitches:   3,
+		}
+		doA := func() *httptest.ResponseRecorder {
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			c.Request = httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+			c.Set(string(middleware2.ContextKeyAPIKey), &service.APIKey{GroupID: &grpA.ID, Group: grpA})
+			h.Models(c)
+			return rec
+		}
+
+		// Underscore-delimited gpt_seat_preview is filtered cleanly on unpinned path and marks manifest non-authoritative (never persisted to group cache).
+		mode.Store(3)
+		recG17 := doA()
+		require.Equal(t, http.StatusOK, recG17.Code)
+		require.Equal(t, "false", recG17.Header().Get("X-Models-Authoritative"))
+		require.Contains(t, recG17.Body.String(), `"gpt-6.3-astra"`)
+		require.NotContains(t, recG17.Body.String(), "gpt_seat_preview")
+		_, cachedG17 := dppsPeekCacheEntryForTest(grpAKey)
+		require.False(t, cachedG17)
+
+		// Advance past staleTTL, switch to clean manifest -> authoritative warm group cache is populated.
+		warmTime := baseTime.Add(10 * time.Minute)
+		clockUnix.Store(warmTime.UnixNano())
+		mode.Store(0)
+		recWarm := doA()
+		require.Equal(t, http.StatusOK, recWarm.Code)
+		require.Equal(t, "true", recWarm.Header().Get("X-Models-Authoritative"))
+		require.Contains(t, recWarm.Body.String(), `"gpt-6.3-retired-shadow"`)
+		_, hasWarm := dppsPeekCacheEntryForTest(grpAKey)
+		require.True(t, hasWarm)
+
+		// Reject via sibling shadowB -> records rejection on shared parentID while grpA cache stays intact.
+		mode.Store(1)
+		_, _, _, _, err403 := og.DppsFetchCodexModelsManifestWithProvenance(context.Background(), &shadowB, "", "", true)
+		require.Error(t, err403)
+		_, stillIntact := dppsPeekCacheEntryForTest(grpAKey)
+		require.True(t, stillIntact)
+
+		// Advance past staleTTL on shadowA -> 503 detects parentID rejection via provenance, wipes grpA cache, and omits retired slug.
+		clockUnix.Store(warmTime.Add(10 * time.Minute).UnixNano())
+		mode.Store(2)
+		idsAfter, _, outAfter, errAfter := h.dppsObserveLiveOpenAIModelsWithMode(context.Background(), grpA, false)
+		require.Error(t, errAfter)
+		require.Equal(t, dppsLiveManifestRetryable, outAfter)
+		require.Empty(t, idsAfter)
+		_, stillAfter := dppsPeekCacheEntryForTest(grpAKey)
+		require.False(t, stillAfter)
+		require.NotContains(t, doA().Body.String(), `"gpt-6.3-retired-shadow"`)
 	})
 }
 

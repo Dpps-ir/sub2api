@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"sync/atomic"
 	"testing"
@@ -696,7 +697,7 @@ func TestDppsCodexManifestSanitizesURLUserinfoColdAndCached(t *testing.T) {
 		calls.Add(1)
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("ETag", `"manifest-urlinfo-v1"`)
-		_, _ = w.Write([]byte(`{"models":[{"slug":"gpt-6.3-astra","display_name":"GPT-6.3 Astra","description":"See https://user:demo-pass@example.invalid/model","docs":"https://docs.example.invalid/models/@latest","meta":{"ref":"https://u2:demo-pass@example.invalid/n","https://u3:demo-pass@example.invalid/k":"v"}}],"notice":"https://u4:demo-pass@example.invalid/env","https://u5:demo-pass@example.invalid/ek":"v"}`))
+		_, _ = w.Write([]byte(`{"models":[{"slug":"gpt-6.3-astra","display_name":"GPT-6.3 Astra","description":"See https://user:demo-pass@example.invalid/model and //reluser:rel-pass@example.invalid/model","docs":"https://docs.example.invalid/models/@latest","reldocs":"//docs.example.invalid/models/@latest","api_keys":["opaque-manifest-key-1"],"meta":{"ref":"https://u2:demo-pass@example.invalid/n","relref":"//rel2:rel-pass@example.invalid/n","https://u3:demo-pass@example.invalid/k":"v","//rel3:rel-pass@example.invalid/k":"v"}}],"notice":"https://u4:demo-pass@example.invalid/env","relnotice":"//rel4:rel-pass@example.invalid/env","https://u5:demo-pass@example.invalid/ek":"v","//rel5:rel-pass@example.invalid/ek":"v","api_keys":["opaque-env-key"]}`))
 	}))
 	defer srv.Close()
 	t.Setenv("SUB2API_TEST_CHATGPT_BASE_URL", srv.URL)
@@ -719,7 +720,12 @@ func TestDppsCodexManifestSanitizesURLUserinfoColdAndCached(t *testing.T) {
 		require.Contains(t, body, `"gpt-6.3-astra"`)
 		require.Contains(t, body, `"GPT-6.3 Astra"`)
 		require.Contains(t, body, `https://docs.example.invalid/models/@latest`)
-		for _, bad := range []string{"demo-pass", "user:demo-pass", "u2:demo-pass", "u3:demo-pass", "u4:demo-pass", "u5:demo-pass"} {
+		require.Contains(t, body, `//docs.example.invalid/models/@latest`)
+		for _, bad := range []string{
+			"demo-pass", "rel-pass", "user:demo-pass", "u2:demo-pass", "u3:demo-pass", "u4:demo-pass", "u5:demo-pass",
+			"reluser:rel-pass", "rel2:rel-pass", "rel3:rel-pass", "rel4:rel-pass", "rel5:rel-pass",
+			"opaque-manifest-key-1", "opaque-env-key", `"api_keys"`,
+		} {
 			require.NotContains(t, body, bad)
 		}
 	}
@@ -734,6 +740,98 @@ func TestDppsCodexManifestSanitizesURLUserinfoColdAndCached(t *testing.T) {
 	require.False(t, liveWarm)
 	assertClean(warm)
 	require.EqualValues(t, 1, calls.Load())
+}
+
+func TestDppsCodexManifestReasoningSanitizationPreservesInvalidityColdAndCached(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("ETag", `"manifest-lvlsan-v1"`)
+		_, _ = w.Write([]byte(`{"models":[` +
+			`{"slug":"gpt-6.3-badlvl-str","supported_reasoning_levels":["sk-secret12345678"]},` +
+			`{"slug":"gpt-6.3-badlvl-url","supported_reasoning_levels":["//u:rel-pass@example.invalid/x"]},` +
+			`{"slug":"gpt-6.3-badlvl-mixed","supported_reasoning_levels":[{"effort":"high"},"sk-secret12345678"]},` +
+			`{"slug":"gpt-6.3-oklvl-empty","supported_reasoning_levels":[]}` +
+			`]}`))
+	}))
+	defer srv.Close()
+	t.Setenv("SUB2API_TEST_CHATGPT_BASE_URL", srv.URL)
+
+	svc := NewOpenAIGatewayService(
+		nil, nil, nil, nil, nil, nil, nil, &config.Config{RunMode: config.RunModeSimple},
+		nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil,
+	)
+	acc := &Account{
+		ID:          97,
+		Platform:    PlatformOpenAI,
+		Type:        AccountTypeOAuth,
+		Status:      StatusActive,
+		Schedulable: true,
+		Credentials: map[string]any{"access_token": "tok-lvl-san"},
+	}
+	assertSanitized := func(resp *OpenAIModelsResponse) {
+		t.Helper()
+		body := string(resp.Body)
+		require.NotContains(t, body, "sk-secret12345678")
+		require.NotContains(t, body, "rel-pass")
+		var doc struct {
+			Models []map[string]any `json:"models"`
+		}
+		require.NoError(t, json.Unmarshal(resp.Body, &doc))
+		bySlug := make(map[string]map[string]any, len(doc.Models))
+		for _, m := range doc.Models {
+			s, _ := m["slug"].(string)
+			bySlug[s] = m
+		}
+		for _, badSlug := range []string{"gpt-6.3-badlvl-str", "gpt-6.3-badlvl-url", "gpt-6.3-badlvl-mixed"} {
+			m := bySlug[badSlug]
+			require.NotNil(t, m)
+			val, exists := m["supported_reasoning_levels"]
+			require.True(t, exists, "%s must preserve supported_reasoning_levels:null rather than omitting it", badSlug)
+			require.Nil(t, val, "%s must mark supported_reasoning_levels null instead of empty [] or partial", badSlug)
+		}
+		okM := bySlug["gpt-6.3-oklvl-empty"]
+		require.NotNil(t, okM)
+		emptySlice, isSlice := okM["supported_reasoning_levels"].([]any)
+		require.True(t, isSlice)
+		require.Empty(t, emptySlice)
+	}
+
+	cold, liveCold, _, _, errCold := svc.DppsFetchCodexModelsManifestWithProvenance(context.Background(), acc, "", "", false)
+	require.NoError(t, errCold)
+	require.True(t, liveCold)
+	assertSanitized(cold)
+
+	warm, liveWarm, _, _, errWarm := svc.DppsFetchCodexModelsManifestWithProvenance(context.Background(), acc, "", "", false)
+	require.NoError(t, errWarm)
+	require.False(t, liveWarm)
+	assertSanitized(warm)
+	require.EqualValues(t, 1, calls.Load())
+}
+
+func TestDppsCatalogCacheEvictionInvalidatesOldProvenance(t *testing.T) {
+	newBareSvc := func() *OpenAIGatewayService {
+		return NewOpenAIGatewayService(
+			nil, nil, nil, nil, nil, nil, nil, &config.Config{RunMode: config.RunModeSimple},
+			nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil,
+		)
+	}
+	svc1 := newBareSvc()
+	p1 := svc1.DppsTestCatalogProvenance(910, 1)
+	require.False(t, svc1.DppsIsCatalogProvenanceInvalidated([]DppsCatalogProvenance{p1}))
+
+	keep := make([]*OpenAIGatewayService, 0, 260)
+	for i := 0; i < 260; i++ {
+		s := newBareSvc()
+		_ = s.dppsCatalogCache()
+		keep = append(keep, s)
+	}
+	require.True(t, svc1.DppsIsCatalogProvenanceInvalidated([]DppsCatalogProvenance{p1}))
+	// Recreating a replacement cache on svc1 must still fail closed for p1.
+	_ = svc1.dppsCatalogCache()
+	require.True(t, svc1.DppsIsCatalogProvenanceInvalidated([]DppsCatalogProvenance{p1}))
+	runtime.KeepAlive(keep)
 }
 
 func TestDppsAccountRejectHistoryPruningFailsClosed(t *testing.T) {

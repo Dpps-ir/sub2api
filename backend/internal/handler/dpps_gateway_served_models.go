@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"maps"
 	"net/http"
 	"sort"
 	"strings"
@@ -229,11 +228,11 @@ func (h *GatewayHandler) dppsLiveCodexManifestSlugs(ctx context.Context, group *
 }
 
 func (h *GatewayHandler) dppsLiveCodexManifestSlugsWithMode(ctx context.Context, group *service.Group, forceLive bool) ([]string, bool, dppsLiveManifestOutcome, error) {
-	ids, attempted, outcome, _, err := h.dppsLiveCodexManifestSlugsWithSeqs(ctx, group, forceLive)
+	ids, attempted, outcome, _, err := h.dppsLiveCodexManifestSlugsWithProvenance(ctx, group, forceLive)
 	return ids, attempted, outcome, err
 }
 
-func (h *GatewayHandler) dppsLiveCodexManifestSlugsWithSeqs(ctx context.Context, group *service.Group, forceLive bool) ([]string, bool, dppsLiveManifestOutcome, map[int64]uint64, error) {
+func (h *GatewayHandler) dppsLiveCodexManifestSlugsWithProvenance(ctx context.Context, group *service.Group, forceLive bool) ([]string, bool, dppsLiveManifestOutcome, []service.DppsCatalogProvenance, error) {
 	if h == nil || h.openAIGatewayService == nil || group == nil {
 		return nil, false, dppsLiveManifestAuthoritative, nil, nil
 	}
@@ -267,13 +266,13 @@ func (h *GatewayHandler) dppsLiveCodexManifestSlugsWithSeqs(ctx context.Context,
 	anyCached := false
 	anyPartial := false
 	var unionSlugs []string
-	var accountFetchSeqs map[int64]uint64
+	var provs []service.DppsCatalogProvenance
 	for _, account := range oauthAccounts {
 		if oauthFailed >= maxSwitches {
 			break
 		}
 		oauthTried++
-		manifest, liveManifest, manifestComplete, fetchSeq, ferr := h.openAIGatewayService.DppsFetchCodexModelsManifestWithSeq(ctx, account, "", "", forceLive)
+		manifest, liveManifest, manifestComplete, prov, ferr := h.openAIGatewayService.DppsFetchCodexModelsManifestWithProvenance(ctx, account, "", "", forceLive)
 		if ferr != nil {
 			if errors.Is(ferr, context.Canceled) || errors.Is(ferr, context.DeadlineExceeded) {
 				return nil, true, dppsLiveManifestIndeterminate, nil, ferr
@@ -343,24 +342,19 @@ func (h *GatewayHandler) dppsLiveCodexManifestSlugsWithSeqs(ctx context.Context,
 		if !liveManifest {
 			anyCached = true
 		}
-		if account.ID > 0 {
-			if accountFetchSeqs == nil {
-				accountFetchSeqs = make(map[int64]uint64)
-			}
-			accountFetchSeqs[account.ID] = fetchSeq
-		}
+		provs = append(provs, prov)
 		unionSlugs = append(unionSlugs, slugs...)
 	}
 	exhausted := !truncated && oauthTried == len(oauthAccounts)
 	if oauthSucceeded > 0 {
 		merged := dppsUniqueSortedIDs(unionSlugs)
 		if !exhausted || oauthFailed > 0 || anyPartial {
-			return merged, true, dppsLiveManifestPartial, accountFetchSeqs, nil
+			return merged, true, dppsLiveManifestPartial, provs, nil
 		}
 		if anyCached {
-			return merged, true, dppsLiveManifestCached, accountFetchSeqs, nil
+			return merged, true, dppsLiveManifestCached, provs, nil
 		}
-		return merged, true, dppsLiveManifestAuthoritative, accountFetchSeqs, nil
+		return merged, true, dppsLiveManifestAuthoritative, provs, nil
 	}
 	if lastErr == nil {
 		lastErr = errors.New("codex models manifest unavailable")
@@ -390,9 +384,8 @@ type dppsLiveModelsCacheKey struct {
 
 type dppsLiveModelsCacheEntry struct {
 	models             []string
-	accountFetchSeqs   map[int64]uint64
+	provs              []service.DppsCatalogProvenance
 	svc                weak.Pointer[service.OpenAIGatewayService]
-	cacheID            uint64
 	lastAppliedGen     uint64
 	lastAppliedOutcome dppsLiveManifestOutcome
 	inFlight           int
@@ -403,17 +396,14 @@ func dppsLiveCacheEntryRejected(ent *dppsLiveModelsCacheEntry, svc *service.Open
 	if ent == nil || len(ent.models) == 0 {
 		return false
 	}
-	if svc == nil || len(ent.accountFetchSeqs) == 0 {
+	if svc == nil || len(ent.provs) == 0 {
 		return true
 	}
 	entSvc := ent.svc.Value()
 	if entSvc == nil || entSvc != svc {
 		return true
 	}
-	if ent.cacheID == 0 || svc.DppsCatalogCacheID() != ent.cacheID {
-		return true
-	}
-	return entSvc.DppsAnyAccountRejectedAfter(ent.accountFetchSeqs)
+	return entSvc.DppsIsCatalogProvenanceInvalidated(ent.provs)
 }
 
 var dppsLiveOpenAIModelsCache = struct {
@@ -547,7 +537,7 @@ func (h *GatewayHandler) dppsObserveLiveOpenAIModelsWithMode(ctx context.Context
 			dppsFinishLiveModelsObservation(key)
 		}
 	}()
-	liveIDs, attempted, outcome, accountFetchSeqs, err := h.dppsLiveCodexManifestSlugsWithSeqs(ctx, group, forceLive)
+	liveIDs, attempted, outcome, provs, err := h.dppsLiveCodexManifestSlugsWithProvenance(ctx, group, forceLive)
 	switch outcome {
 	case dppsLiveManifestAuthoritative:
 		if err != nil {
@@ -555,7 +545,7 @@ func (h *GatewayHandler) dppsObserveLiveOpenAIModelsWithMode(ctx context.Context
 			released = true
 			return liveIDs, attempted, outcome, err
 		}
-		obsRejected := len(accountFetchSeqs) > 0 && h.openAIGatewayService.DppsAnyAccountRejectedAfter(accountFetchSeqs)
+		obsRejected := len(provs) > 0 && h.openAIGatewayService.DppsIsCatalogProvenanceInvalidated(provs)
 		now := dppsLiveModelsNow()
 		dppsLiveOpenAIModelsCache.Lock()
 		ent := dppsLiveOpenAIModelsCache.entries[key]
@@ -574,9 +564,8 @@ func (h *GatewayHandler) dppsObserveLiveOpenAIModelsWithMode(ctx context.Context
 					ent.lastAppliedOutcome = dppsLiveManifestDefinitive
 				}
 				ent.models = nil
-				ent.accountFetchSeqs = nil
+				ent.provs = nil
 				ent.svc = weak.Pointer[service.OpenAIGatewayService]{}
-				ent.cacheID = 0
 			}
 			dppsPruneLiveModelsCacheLocked(now, dppsLiveModelsCacheMaxEntries)
 			dppsLiveOpenAIModelsCache.Unlock()
@@ -586,9 +575,8 @@ func (h *GatewayHandler) dppsObserveLiveOpenAIModelsWithMode(ctx context.Context
 		if obsGen < ent.lastAppliedGen {
 			if ent.lastAppliedOutcome == dppsLiveManifestDefinitive || dppsLiveCacheEntryRejected(ent, h.openAIGatewayService) {
 				ent.models = nil
-				ent.accountFetchSeqs = nil
+				ent.provs = nil
 				ent.svc = weak.Pointer[service.OpenAIGatewayService]{}
-				ent.cacheID = 0
 				dppsPruneLiveModelsCacheLocked(now, dppsLiveModelsCacheMaxEntries)
 				dppsLiveOpenAIModelsCache.Unlock()
 				released = true
@@ -602,26 +590,24 @@ func (h *GatewayHandler) dppsObserveLiveOpenAIModelsWithMode(ctx context.Context
 		}
 		ent.lastAppliedGen = obsGen
 		ent.lastAppliedOutcome = dppsLiveManifestAuthoritative
-		if !attempted || len(liveIDs) == 0 {
+		if !attempted || len(liveIDs) == 0 || len(provs) == 0 {
 			ent.models = nil
-			ent.accountFetchSeqs = nil
+			ent.provs = nil
 			ent.svc = weak.Pointer[service.OpenAIGatewayService]{}
-			ent.cacheID = 0
 			dppsPruneLiveModelsCacheLocked(now, dppsLiveModelsCacheMaxEntries)
 			dppsLiveOpenAIModelsCache.Unlock()
 			released = true
 			return nil, attempted, outcome, nil
 		}
 		ent.models = append([]string(nil), liveIDs...)
-		ent.accountFetchSeqs = maps.Clone(accountFetchSeqs)
+		ent.provs = append([]service.DppsCatalogProvenance(nil), provs...)
 		ent.svc = weak.Make(h.openAIGatewayService)
-		ent.cacheID = h.openAIGatewayService.DppsCatalogCacheID()
 		dppsPruneLiveModelsCacheLocked(now, dppsLiveModelsCacheMaxEntries)
 		dppsLiveOpenAIModelsCache.Unlock()
 		released = true
 		return append([]string(nil), liveIDs...), attempted, outcome, nil
 	case dppsLiveManifestCached, dppsLiveManifestPartial:
-		obsRejected := len(accountFetchSeqs) > 0 && h.openAIGatewayService.DppsAnyAccountRejectedAfter(accountFetchSeqs)
+		obsRejected := len(provs) > 0 && h.openAIGatewayService.DppsIsCatalogProvenanceInvalidated(provs)
 		now := dppsLiveModelsNow()
 		dppsLiveOpenAIModelsCache.Lock()
 		if ent := dppsLiveOpenAIModelsCache.entries[key]; ent != nil {
@@ -632,9 +618,8 @@ func (h *GatewayHandler) dppsObserveLiveOpenAIModelsWithMode(ctx context.Context
 			if obsRejected {
 				if dppsLiveCacheEntryRejected(ent, h.openAIGatewayService) {
 					ent.models = nil
-					ent.accountFetchSeqs = nil
+					ent.provs = nil
 					ent.svc = weak.Pointer[service.OpenAIGatewayService]{}
-					ent.cacheID = 0
 					ent.lastAppliedOutcome = dppsLiveManifestDefinitive
 				}
 				dppsPruneLiveModelsCacheLocked(now, dppsLiveModelsCacheMaxEntries)
@@ -645,9 +630,8 @@ func (h *GatewayHandler) dppsObserveLiveOpenAIModelsWithMode(ctx context.Context
 			if obsGen < ent.lastAppliedGen {
 				if ent.lastAppliedOutcome == dppsLiveManifestDefinitive || dppsLiveCacheEntryRejected(ent, h.openAIGatewayService) {
 					ent.models = nil
-					ent.accountFetchSeqs = nil
+					ent.provs = nil
 					ent.svc = weak.Pointer[service.OpenAIGatewayService]{}
-					ent.cacheID = 0
 					dppsPruneLiveModelsCacheLocked(now, dppsLiveModelsCacheMaxEntries)
 					dppsLiveOpenAIModelsCache.Unlock()
 					released = true
@@ -687,9 +671,8 @@ func (h *GatewayHandler) dppsObserveLiveOpenAIModelsWithMode(ctx context.Context
 			ent.lastAppliedGen = obsGen
 			ent.lastAppliedOutcome = dppsLiveManifestDefinitive
 			ent.models = nil
-			ent.accountFetchSeqs = nil
+			ent.provs = nil
 			ent.svc = weak.Pointer[service.OpenAIGatewayService]{}
-			ent.cacheID = 0
 		}
 		dppsPruneLiveModelsCacheLocked(now, dppsLiveModelsCacheMaxEntries)
 		dppsLiveOpenAIModelsCache.Unlock()
@@ -702,9 +685,8 @@ func (h *GatewayHandler) dppsObserveLiveOpenAIModelsWithMode(ctx context.Context
 		if ent := dppsLiveOpenAIModelsCache.entries[key]; ent != nil {
 			if dppsLiveCacheEntryRejected(ent, h.openAIGatewayService) {
 				ent.models = nil
-				ent.accountFetchSeqs = nil
+				ent.provs = nil
 				ent.svc = weak.Pointer[service.OpenAIGatewayService]{}
-				ent.cacheID = 0
 				ent.lastAppliedOutcome = dppsLiveManifestDefinitive
 			} else {
 				cached = append([]string(nil), ent.models...)
