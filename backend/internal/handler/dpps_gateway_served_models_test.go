@@ -2958,6 +2958,87 @@ func TestDppsPinnedOpenAIModelsHTTP_AmbiguousCaseFoldedKeysAndNilService(t *test
 		require.False(t, stillAfter)
 		require.NotContains(t, doA().Body.String(), `"gpt-6.3-retired-shadow"`)
 	})
+
+	t.Run("pinned_shared_owner_rejection_excludes_both_sibling_shadows_together", func(t *testing.T) {
+		pinParentID := int64(820)
+		pinParent := newPinnedCodexAccount(pinParentID, service.StatusActive, true, false)
+		pinParent.Type = service.AccountTypeOAuth
+		pinParent.Credentials = map[string]any{"access_token": "tok-pin-parent", "chatgpt_account_id": "acct-pin-parent"}
+		pinShadowA := newPinnedCodexAccount(821, service.StatusActive, true, false)
+		pinShadowA.Type = service.AccountTypeOAuth
+		pinShadowA.ParentAccountID = &pinParentID
+		pinShadowA.Credentials = map[string]any{}
+		pinShadowB := newPinnedCodexAccount(822, service.StatusActive, true, false)
+		pinShadowB.Type = service.AccountTypeOAuth
+		pinShadowB.ParentAccountID = &pinParentID
+		pinShadowB.Credentials = map[string]any{}
+		pinGrp := &service.Group{
+			ID:       821,
+			Platform: service.PlatformOpenAI,
+			CodexModelsManifestConfig: service.GroupCodexModelsManifestConfig{
+				Enabled:    true,
+				AccountIDs: []int64{pinShadowA.ID, pinShadowB.ID},
+			},
+		}
+
+		started := make(chan struct{})
+		release := make(chan struct{})
+		var releaseOnce sync.Once
+		closeRelease := func() { releaseOnce.Do(func() { close(release) }) }
+		defer closeRelease()
+
+		var reqNum atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			n := reqNum.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			if n <= 2 {
+				if n == 2 {
+					close(started)
+				}
+				<-release
+				_, _ = w.Write([]byte(`{"models":[{"slug":"gpt-6.3-retired-pinned-shadow"}]}`))
+				return
+			}
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"error":{"message":"forbidden"}}`))
+		}))
+		defer srv.Close()
+		t.Setenv("SUB2API_TEST_CHATGPT_BASE_URL", srv.URL)
+
+		repo := &dppsDelegatedTestRepo{
+			codexModelsFailoverAccountRepo: codexModelsFailoverAccountRepo{
+				accounts: []service.Account{pinShadowA, pinShadowB},
+			},
+			byID: map[int64]service.Account{
+				pinParentID:   pinParent,
+				pinShadowA.ID: pinShadowA,
+				pinShadowB.ID: pinShadowB,
+			},
+		}
+		og := service.NewOpenAIGatewayService(repo, nil, nil, nil, nil, nil, nil, &config.Config{RunMode: config.RunModeSimple}, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+		h := &GatewayHandler{openAIGatewayService: og, maxAccountSwitches: 3}
+
+		rec := httptest.NewRecorder()
+		doneHTTP := make(chan struct{})
+		go func() {
+			defer close(doneHTTP)
+			c, _ := gin.CreateTestContext(rec)
+			c.Request = httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+			c.Set(string(middleware2.ContextKeyAPIKey), &service.APIKey{GroupID: &pinGrp.ID, Group: pinGrp})
+			h.Models(c)
+		}()
+		<-started
+
+		// Force 403 rejection on pinParent while the concurrent pinned request is waiting to validate both sibling shadows.
+		_, _, _, _, rejErr := og.DppsFetchCodexModelsManifestWithProvenance(context.Background(), &pinParent, "", "", true)
+		require.Error(t, rejErr)
+
+		closeRelease()
+		<-doneHTTP
+		require.Equal(t, http.StatusServiceUnavailable, rec.Code, rec.Body.String())
+		require.Equal(t, "false", rec.Header().Get("X-Models-Authoritative"))
+		require.NotContains(t, rec.Body.String(), "gpt-6.3-retired-pinned-shadow")
+	})
 }
 
 type dppsDelegatedTestRepo struct {

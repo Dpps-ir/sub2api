@@ -704,13 +704,8 @@ func (c *dppsServiceCatalogCache) invalidateIfNotSuperseded(key string, accountI
 	delete(c.entries, key)
 }
 
-func (c *dppsServiceCatalogCache) anyAccountRejectedAfter(accountFetchSeqs map[int64]uint64) bool {
-	if c == nil || len(accountFetchSeqs) == 0 {
-		return false
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if len(c.accountRejectSeq) == 0 && c.prunedRejectSeq == 0 {
+func (c *dppsServiceCatalogCache) anyAccountRejectedAfterLocked(accountFetchSeqs map[int64]uint64) bool {
+	if c == nil || len(accountFetchSeqs) == 0 || (len(c.accountRejectSeq) == 0 && c.prunedRejectSeq == 0) {
 		return false
 	}
 	for accID, entrySeq := range accountFetchSeqs {
@@ -724,10 +719,18 @@ func (c *dppsServiceCatalogCache) anyAccountRejectedAfter(accountFetchSeqs map[i
 	return false
 }
 
-// DppsIsCatalogProvenanceInvalidated atomically verifies that every provenance
-// entry came from s's active catalog cache instance (not evicted/replaced) and
-// that none of its accounts (including resolved credential owners) were
-// definitively rejected after the recorded fetch sequence or lost to pruning.
+func (c *dppsServiceCatalogCache) anyAccountRejectedAfter(accountFetchSeqs map[int64]uint64) bool {
+	if c == nil || len(accountFetchSeqs) == 0 {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.anyAccountRejectedAfterLocked(accountFetchSeqs)
+}
+
+// DppsIsCatalogProvenanceInvalidated atomically verifies across one locked cache
+// snapshot that every provenance entry came from s's active catalog cache instance
+// (not evicted/replaced) and that none of its accounts were definitively rejected.
 func (s *OpenAIGatewayService) DppsIsCatalogProvenanceInvalidated(provs []DppsCatalogProvenance) bool {
 	if s == nil || len(provs) == 0 {
 		return true
@@ -736,15 +739,42 @@ func (s *OpenAIGatewayService) DppsIsCatalogProvenanceInvalidated(provs []DppsCa
 	if curCache == nil {
 		return true
 	}
+	curCache.mu.Lock()
+	invalidated := false
 	for _, p := range provs {
-		if p.cache == nil || p.cache != curCache || len(p.accountSeqs) == 0 {
-			return true
-		}
-		if curCache.anyAccountRejectedAfter(p.accountSeqs) {
-			return true
+		if p.cache == nil || p.cache != curCache || len(p.accountSeqs) == 0 || curCache.anyAccountRejectedAfterLocked(p.accountSeqs) {
+			invalidated = true
+			break
 		}
 	}
+	curCache.mu.Unlock()
+	if invalidated {
+		return true
+	}
 	return s.dppsCurrentCatalogCache() != curCache
+}
+
+// dppsFilterValidCatalogProvenances evaluates all contributor provenances against
+// a single locked cache snapshot so shared credential owners are kept or excluded
+// atomically together.
+func (s *OpenAIGatewayService) dppsFilterValidCatalogProvenances(provs []DppsCatalogProvenance) []bool {
+	keep := make([]bool, len(provs))
+	if s == nil || len(provs) == 0 {
+		return keep
+	}
+	curCache := s.dppsCurrentCatalogCache()
+	if curCache == nil {
+		return keep
+	}
+	curCache.mu.Lock()
+	for i, p := range provs {
+		keep[i] = p.cache != nil && p.cache == curCache && len(p.accountSeqs) > 0 && !curCache.anyAccountRejectedAfterLocked(p.accountSeqs)
+	}
+	curCache.mu.Unlock()
+	if s.dppsCurrentCatalogCache() != curCache {
+		clear(keep)
+	}
+	return keep
 }
 
 // DppsAnyAccountRejectedAfter reports whether any account in accountFetchSeqs
@@ -1325,7 +1355,7 @@ func dppsDecodeStrictJSONPayload(raw json.RawMessage) (any, error) {
 	return v, nil
 }
 
-var dppsSensitiveJSONFieldNameRE = regexp.MustCompile(`(?i)^(?:x[_-]?)?(?:tokens?|jwts?|bearers?|apikeys?|access[_-]?tokens?|refresh[_-]?tokens?|id[_-]?tokens?|auth[_-]?tokens?|session[_-]?tokens?|bearer[_-]?tokens?|csrf[_-]?tokens?|oauth[_-]?tokens?|api[_-]?keys?|secret[_-]?keys?|private[_-]?keys?|signing[_-]?keys?|encryption[_-]?keys?|master[_-]?keys?|client[_-]?secrets?|webhook[_-]?secrets?|shared[_-]?secrets?|secrets?|passwords?|passwds?|pwd|credentials?|authorization|proxy[_-]?authorization|cookies?|set[_-]?cookie|headers|custom[_-]?headers|header[_-]?overrides)$`)
+var dppsSensitiveJSONFieldNameRE = regexp.MustCompile(`(?i)^(?:x[_-]?)?(?:tokens?|jwts?|bearers?|apikeys?|(?:api|jwt|access|refresh|id|auth|session|bearer|csrf|oauth)[_-]?tokens?|(?:api|secret|private|signing|encryption|master)[_-]?keys?|(?:client|webhook|shared)[_-]?secrets?|secrets?|passwords?|passwds?|pwds?|credentials?|authorization|proxy[_-]?authorization|cookies?|set[_-]?cookies?|headers?|custom[_-]?headers?|header[_-]?overrides?)$`)
 
 func dppsIsSensitiveJSONFieldName(k string) bool {
 	lk := strings.ToLower(strings.TrimSpace(k))
@@ -1340,6 +1370,7 @@ func dppsIsSensitiveJSONFieldName(k string) bool {
 		return true
 	}
 	for _, suf := range []string{
+		"_api_tokens", "-api-tokens", "_jwt_tokens", "-jwt-tokens",
 		"_auth_tokens", "-auth-tokens", "_access_tokens", "-access-tokens",
 		"_refresh_tokens", "-refresh-tokens", "_id_tokens", "-id-tokens",
 		"_session_tokens", "-session-tokens", "_bearer_tokens", "-bearer-tokens",
@@ -1356,6 +1387,9 @@ func dppsIsSensitiveJSONFieldName(k string) bool {
 		"_signing_key", "-signing-key", "_signing_keys", "-signing-keys",
 		"_encryption_key", "-encryption-key", "_encryption_keys", "-encryption-keys",
 		"_master_key", "-master-key", "_master_keys", "-master-keys",
+		"_client_secret", "-client-secret", "_client_secrets", "-client-secrets",
+		"_webhook_secret", "-webhook-secret", "_webhook_secrets", "-webhook-secrets",
+		"_shared_secret", "-shared-secret", "_shared_secrets", "-shared-secrets",
 		"_credential", "-credential", "_credentials", "-credentials",
 		"_cookie", "-cookie", "_cookies", "-cookies",
 	} {
@@ -1544,6 +1578,9 @@ func dppsSanitizeJSONValue(v any, idField string, isRootItem bool, secrets []str
 				continue
 			}
 			if dppsIsSensitiveJSONFieldName(k) || DppsIDContainsAnySecret(k, secrets) || dppsLooksLikeCredentialString(k) {
+				if isRootItem && strings.EqualFold(k, "supported_reasoning_levels") {
+					return nil, true
+				}
 				scrubbed = true
 				continue
 			}
@@ -1668,7 +1705,7 @@ func dppsSanitizeOpenAIModelsBody(rawBody []byte, fromManifest bool, secrets []s
 			complete = false
 		}
 		cleanedItem, _, serr := dppsSanitizeRawJSONPayload(rawItem, idField, true, secrets)
-		if serr != nil {
+		if serr != nil || cleanedItem == nil {
 			complete = false
 			continue
 		}
@@ -2182,23 +2219,29 @@ func (s *OpenAIGatewayService) dppsFetchPinnedOpenAIModelsListWithMode(ctx conte
 	if len(results) == 0 {
 		return nil, nil, false, ErrNoPinnedCodexModelsAccounts
 	}
+	contribMu.Lock()
+	resultProvs := make([]DppsCatalogProvenance, len(results))
+	for i, result := range results {
+		if result.account != nil && result.response != nil {
+			resultProvs[i] = contribProvs[result.response]
+		}
+	}
+	contribMu.Unlock()
+	keepProvs := s.dppsFilterValidCatalogProvenances(resultProvs)
 	usableResults := make([]pinnedOpenAIModelsResult, 0, len(results))
 	anyRejected := false
-	contribMu.Lock()
-	for _, result := range results {
+	for i, result := range results {
 		if result.account == nil || result.response == nil {
 			nonAuthoritative.Store(true)
 			continue
 		}
-		prov := contribProvs[result.response]
-		if s.DppsIsCatalogProvenanceInvalidated([]DppsCatalogProvenance{prov}) {
+		if !keepProvs[i] {
 			anyRejected = true
 			nonAuthoritative.Store(true)
 			continue
 		}
 		usableResults = append(usableResults, result)
 	}
-	contribMu.Unlock()
 	if len(usableResults) == 0 {
 		if anyRejected {
 			return nil, nil, false, dppsCatalogRejectedErr()

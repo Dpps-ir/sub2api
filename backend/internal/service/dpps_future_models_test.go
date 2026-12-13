@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -697,7 +698,7 @@ func TestDppsCodexManifestSanitizesURLUserinfoColdAndCached(t *testing.T) {
 		calls.Add(1)
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("ETag", `"manifest-urlinfo-v1"`)
-		_, _ = w.Write([]byte(`{"models":[{"slug":"gpt-6.3-astra","display_name":"GPT-6.3 Astra","description":"See https://user:demo-pass@example.invalid/model and //reluser:rel-pass@example.invalid/model","docs":"https://docs.example.invalid/models/@latest","reldocs":"//docs.example.invalid/models/@latest","api_keys":["opaque-manifest-key-1"],"meta":{"ref":"https://u2:demo-pass@example.invalid/n","relref":"//rel2:rel-pass@example.invalid/n","https://u3:demo-pass@example.invalid/k":"v","//rel3:rel-pass@example.invalid/k":"v"}}],"notice":"https://u4:demo-pass@example.invalid/env","relnotice":"//rel4:rel-pass@example.invalid/env","https://u5:demo-pass@example.invalid/ek":"v","//rel5:rel-pass@example.invalid/ek":"v","api_keys":["opaque-env-key"]}`))
+		_, _ = w.Write([]byte(`{"models":[{"slug":"gpt-6.3-astra","display_name":"GPT-6.3 Astra","description":"See https://user:demo-pass@example.invalid/model and //reluser:rel-pass@example.invalid/model","docs":"https://docs.example.invalid/models/@latest","reldocs":"//docs.example.invalid/models/@latest","api_keys":["val-aaa-one"],"api_tokens":["val-bbb-two"],"jwt_tokens":["val-ccc-six"],"upstream_api_tokens":["val-ddd-four"],"passwds":["val-eee-five"],"max_output_tokens":16384,"meta":{"ref":"https://u2:demo-pass@example.invalid/n","relref":"//rel2:rel-pass@example.invalid/n","https://u3:demo-pass@example.invalid/k":"v","//rel3:rel-pass@example.invalid/k":"v"}}],"notice":"https://u4:demo-pass@example.invalid/env","relnotice":"//rel4:rel-pass@example.invalid/env","https://u5:demo-pass@example.invalid/ek":"v","//rel5:rel-pass@example.invalid/ek":"v","api_keys":["env-val-one"],"api_tokens":["env-val-two"],"jwt_tokens":["env-val-six"],"upstream_api_tokens":["env-val-four"],"passwds":["env-val-five"]}`))
 	}))
 	defer srv.Close()
 	t.Setenv("SUB2API_TEST_CHATGPT_BASE_URL", srv.URL)
@@ -719,12 +720,15 @@ func TestDppsCodexManifestSanitizesURLUserinfoColdAndCached(t *testing.T) {
 		body := string(resp.Body)
 		require.Contains(t, body, `"gpt-6.3-astra"`)
 		require.Contains(t, body, `"GPT-6.3 Astra"`)
+		require.Contains(t, body, `"max_output_tokens":16384`)
 		require.Contains(t, body, `https://docs.example.invalid/models/@latest`)
 		require.Contains(t, body, `//docs.example.invalid/models/@latest`)
 		for _, bad := range []string{
 			"demo-pass", "rel-pass", "user:demo-pass", "u2:demo-pass", "u3:demo-pass", "u4:demo-pass", "u5:demo-pass",
 			"reluser:rel-pass", "rel2:rel-pass", "rel3:rel-pass", "rel4:rel-pass", "rel5:rel-pass",
-			"opaque-manifest-key-1", "opaque-env-key", `"api_keys"`,
+			"val-aaa-one", "val-bbb-two", "val-ccc-six", "val-ddd-four", "val-eee-five",
+			"env-val-one", "env-val-two", "env-val-six", "env-val-four", "env-val-five",
+			`"api_keys"`, `"api_tokens"`, `"jwt_tokens"`, `"upstream_api_tokens"`, `"passwds"`,
 		} {
 			require.NotContains(t, body, bad)
 		}
@@ -808,6 +812,95 @@ func TestDppsCodexManifestReasoningSanitizationPreservesInvalidityColdAndCached(
 	require.False(t, liveWarm)
 	assertSanitized(warm)
 	require.EqualValues(t, 1, calls.Load())
+
+	t.Run("secret_named_reasoning_levels_key_drops_item_cold_and_cached", func(t *testing.T) {
+		var secCalls atomic.Int32
+		secSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			secCalls.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("ETag", `"manifest-lvlkey-v1"`)
+			_, _ = w.Write([]byte(`{"models":[` +
+				`{"slug":"gpt-6.3-secret-keyname-null","supported_reasoning_levels":null},` +
+				`{"slug":"gpt-6.3-secret-keyname-arr","supported_reasoning_levels":[{"effort":"high"}]},` +
+				`{"slug":"gpt-6.3-clean-keep"}` +
+				`]}`))
+		}))
+		defer secSrv.Close()
+		t.Setenv("SUB2API_TEST_CHATGPT_BASE_URL", secSrv.URL)
+
+		secSvc := NewOpenAIGatewayService(
+			nil, nil, nil, nil, nil, nil, nil, &config.Config{RunMode: config.RunModeSimple},
+			nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil,
+		)
+		accKeySec := &Account{
+			ID:          197,
+			Platform:    PlatformOpenAI,
+			Type:        AccountTypeOAuth,
+			Status:      StatusActive,
+			Schedulable: true,
+			Credentials: map[string]any{"access_token": "levels"},
+		}
+		assertDropped := func(resp *OpenAIModelsResponse, complete bool) {
+			t.Helper()
+			require.False(t, complete)
+			var doc struct {
+				Models []map[string]any `json:"models"`
+			}
+			require.NoError(t, json.Unmarshal(resp.Body, &doc))
+			require.Len(t, doc.Models, 1)
+			require.Equal(t, "gpt-6.3-clean-keep", doc.Models[0]["slug"])
+		}
+
+		cResp, cLive, cComplete, _, cErr := secSvc.DppsFetchCodexModelsManifestWithProvenance(context.Background(), accKeySec, "", "", false)
+		require.NoError(t, cErr)
+		require.True(t, cLive)
+		assertDropped(cResp, cComplete)
+
+		wResp, wLive, wComplete, _, wErr := secSvc.DppsFetchCodexModelsManifestWithProvenance(context.Background(), accKeySec, "", "", false)
+		require.NoError(t, wErr)
+		require.False(t, wLive)
+		assertDropped(wResp, wComplete)
+		require.EqualValues(t, 1, secCalls.Load())
+	})
+}
+
+func TestDppsPinnedShadowSharedOwnerAtomicSnapshot(t *testing.T) {
+	svc := NewOpenAIGatewayService(
+		nil, nil, nil, nil, nil, nil, nil, &config.Config{RunMode: config.RunModeSimple},
+		nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil,
+	)
+	const parentID int64 = 920
+	cache := svc.dppsCatalogCache()
+	provA := DppsCatalogProvenance{cache: cache, accountSeqs: map[int64]uint64{921: 1, parentID: 1}}
+	provB := DppsCatalogProvenance{cache: cache, accountSeqs: map[int64]uint64{922: 1, parentID: 1}}
+
+	keepBefore := svc.dppsFilterValidCatalogProvenances([]DppsCatalogProvenance{provA, provB})
+	require.Equal(t, []bool{true, true}, keepBefore)
+
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		<-start
+		cache.mu.Lock()
+		cache.recordAccountRejectLocked(parentID, 2)
+		cache.mu.Unlock()
+	}()
+	go func() {
+		defer wg.Done()
+		<-start
+		for i := 0; i < 200; i++ {
+			keep := svc.dppsFilterValidCatalogProvenances([]DppsCatalogProvenance{provA, provB})
+			require.Len(t, keep, 2)
+			require.Equal(t, keep[0], keep[1], "shared credential owner must never keep one shadow and drop its sibling")
+		}
+	}()
+	close(start)
+	wg.Wait()
+
+	keepAfter := svc.dppsFilterValidCatalogProvenances([]DppsCatalogProvenance{provA, provB})
+	require.Equal(t, []bool{false, false}, keepAfter)
 }
 
 func TestDppsCatalogCacheEvictionInvalidatesOldProvenance(t *testing.T) {
