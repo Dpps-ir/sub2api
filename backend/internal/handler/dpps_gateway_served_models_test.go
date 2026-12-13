@@ -1958,6 +1958,8 @@ func TestDppsPinnedOpenAIModelsHTTP_AmbiguousCaseFoldedKeysAndNilService(t *test
 		padZeroPin := pinSecret + "." + strings.Repeat("0", 260)
 		leadExpPin := "0." + strings.Repeat("0", 260) + pinSecret + "e272"
 		overBudgetNum := strings.Repeat("123456789", 30)
+		scaleFracSecret := "12300"
+		scaleIntSecret := "1234.00"
 		bareTokKey := "token"
 		bareTokVal := "opaque-unfamiliar-tok2"
 		seat := newPinnedCodexAccount(752, service.StatusActive, true, false)
@@ -1965,13 +1967,13 @@ func TestDppsPinnedOpenAIModelsHTTP_AmbiguousCaseFoldedKeysAndNilService(t *test
 			"api_key":                akSecret,
 			"base_url":               "https://custhdr.example/v1",
 			"custom_headers_enabled": true,
-			"custom_headers":         map[string]any{"X-Tenant-Auth": "Token " + hdrSecret, "X-Tenant-Pin": pinSecret, "Cookie": fmt.Sprintf(`sid="%s"`, cookieSecret)},
+			"custom_headers":         map[string]any{"X-Tenant-Auth": "Token " + hdrSecret, "X-Tenant-Pin": pinSecret, "X-Scale-Frac": scaleFracSecret, "X-Scale-Int": scaleIntSecret, "Cookie": fmt.Sprintf(`sid="%s"`, cookieSecret)},
 		}
 		up := &codexModelsPinnedHTTPUpstream{
 			bodies: map[int64]string{
-				752: fmt.Sprintf(`{"object":"list","meta":%q,%q:%q,"root_%s":"ok","access_token":"opaque-unfamiliar-tok",%q:%q,"reflected_pin":%s,"reflected_exp_pin":9.98877665544e11,"reflected_pad_pin":%s,"reflected_lead_exp_pin":%s,"reflected_overbudget":%s,"data":[{"id":"gpt-6.3-safe","max_output_tokens":128000,"access_token":"opaque-unfamiliar-tok",%q:%q,"tenant_secret":12345,"reflected_pin":%s,"reflected_exp_pin":9.98877665544e11,"reflected_pad_pin":%s,"reflected_lead_exp_pin":%s,"reflected_overbudget":%s,"description":%q,%q:"leak","nested":{"ok":"clean"}},{"id":"gpt-6.3-dupnest","nested":{"note":%q,"note":"clean"}},{"id":%q},{"id":%q}]}`,
+				752: fmt.Sprintf(`{"object":"list","meta":%q,%q:%q,"root_%s":"ok","access_token":"opaque-unfamiliar-tok",%q:%q,"reflected_pin":%s,"reflected_exp_pin":9.98877665544e11,"reflected_pad_pin":%s,"reflected_lead_exp_pin":%s,"reflected_overbudget":%s,"reflected_scale_frac":1.2300e-1,"reflected_scale_int":1.23400e3,"reflected_zero_overflow":0e999999999,"benign_zero":0.00,"data":[{"id":"gpt-6.3-safe","max_output_tokens":128000,"access_token":"opaque-unfamiliar-tok",%q:%q,"tenant_secret":12345,"reflected_pin":%s,"reflected_exp_pin":9.98877665544e11,"reflected_pad_pin":%s,"reflected_lead_exp_pin":%s,"reflected_overbudget":%s,"reflected_scale_frac":1.2300e-1,"reflected_scale_int":1.23400e3,"reflected_zero_overflow":0e999999999,"description":%q,%q:"leak","nested":{"ok":"clean"}},{"id":"gpt-6.3-dupnest","nested":{"note":%q,"note":"clean"}},{"id":%q},{"id":%q}]}`,
 					cookieSecret, hdrSecret, "val", akSecret, bareTokKey, bareTokVal, pinSecret, padZeroPin, leadExpPin, overBudgetNum, bareTokKey, bareTokVal, pinSecret, padZeroPin, leadExpPin, overBudgetNum, "desc "+hdrSecret, hdrSecret, hdrSecret, hdrSecret, cookieSecret),
-				753: fmt.Sprintf(`{"object":"list","root_%s":"ok","access_token":"opaque-unfamiliar-tok",%q:%q,"reflected_pin":%s,"reflected_exp_pin":9.98877665544e11,"reflected_pad_pin":%s,"reflected_lead_exp_pin":%s,"reflected_overbudget":%s,"models":[{"slug":"gpt-6.3-safe","context_window":400000,"max_output_tokens":128000,"access_token":"opaque-unfamiliar-tok",%q:%q,"tenant_secret":12345,"reflected_pin":%s,"reflected_exp_pin":9.98877665544e11,"reflected_pad_pin":%s,"reflected_lead_exp_pin":%s,"reflected_overbudget":%s}]}`,
+				753: fmt.Sprintf(`{"object":"list","root_%s":"ok","access_token":"opaque-unfamiliar-tok",%q:%q,"reflected_pin":%s,"reflected_exp_pin":9.98877665544e11,"reflected_pad_pin":%s,"reflected_lead_exp_pin":%s,"reflected_overbudget":%s,"reflected_scale_frac":1.2300e-1,"reflected_scale_int":1.23400e3,"reflected_zero_overflow":0e999999999,"benign_zero":0.00,"models":[{"slug":"gpt-6.3-safe","context_window":400000,"max_output_tokens":128000,"access_token":"opaque-unfamiliar-tok",%q:%q,"tenant_secret":12345,"reflected_pin":%s,"reflected_exp_pin":9.98877665544e11,"reflected_pad_pin":%s,"reflected_lead_exp_pin":%s,"reflected_overbudget":%s,"reflected_scale_frac":1.2300e-1,"reflected_scale_int":1.23400e3,"reflected_zero_overflow":0e999999999}]}`,
 					akSecret, bareTokKey, bareTokVal, pinSecret, padZeroPin, leadExpPin, overBudgetNum, bareTokKey, bareTokVal, pinSecret, padZeroPin, leadExpPin, overBudgetNum),
 			},
 		}
@@ -1988,7 +1990,7 @@ func TestDppsPinnedOpenAIModelsHTTP_AmbiguousCaseFoldedKeysAndNilService(t *test
 		require.False(t, comp1)
 		require.Contains(t, string(r1.Body), "gpt-6.3-safe")
 		require.Contains(t, string(r1.Body), `"context_window":272000`)
-		for _, leaked := range []string{hdrSecret, cookieSecret, akSecret, pinSecret, "9.98877665544e11", "reflected_exp_pin", "reflected_pad_pin", "reflected_lead_exp_pin", "reflected_overbudget", "123456789123456789", "root_", "access_token", "opaque-unfamiliar-tok", "opaque-unfamiliar-tok2", `"token"`, "tenant_secret"} {
+		for _, leaked := range []string{hdrSecret, cookieSecret, akSecret, pinSecret, "9.98877665544e11", "reflected_exp_pin", "reflected_pad_pin", "reflected_lead_exp_pin", "reflected_overbudget", "reflected_scale_frac", "reflected_scale_int", "reflected_zero_overflow", "123456789123456789", "root_", "access_token", "opaque-unfamiliar-tok", "opaque-unfamiliar-tok2", `"token"`, "tenant_secret"} {
 			require.NotContains(t, string(r1.Body), leaked)
 		}
 
@@ -1999,7 +2001,7 @@ func TestDppsPinnedOpenAIModelsHTTP_AmbiguousCaseFoldedKeysAndNilService(t *test
 		require.False(t, comp2)
 		require.Contains(t, string(r2.Body), "gpt-6.3-safe")
 		require.Contains(t, string(r2.Body), `"context_window":272000`)
-		for _, leaked := range []string{hdrSecret, cookieSecret, akSecret, pinSecret, "9.98877665544e11", "reflected_exp_pin", "reflected_pad_pin", "reflected_lead_exp_pin", "reflected_overbudget", "123456789123456789", "root_", "access_token", "opaque-unfamiliar-tok", "opaque-unfamiliar-tok2", `"token"`, "tenant_secret"} {
+		for _, leaked := range []string{hdrSecret, cookieSecret, akSecret, pinSecret, "9.98877665544e11", "reflected_exp_pin", "reflected_pad_pin", "reflected_lead_exp_pin", "reflected_overbudget", "reflected_scale_frac", "reflected_scale_int", "reflected_zero_overflow", "123456789123456789", "root_", "access_token", "opaque-unfamiliar-tok", "opaque-unfamiliar-tok2", `"token"`, "tenant_secret"} {
 			require.NotContains(t, string(r2.Body), leaked)
 		}
 
@@ -2011,7 +2013,8 @@ func TestDppsPinnedOpenAIModelsHTTP_AmbiguousCaseFoldedKeysAndNilService(t *test
 		require.True(t, liveM1)
 		require.True(t, compM1)
 		require.Contains(t, string(rm1.Body), `"max_output_tokens":128000`)
-		for _, leaked := range []string{akSecret, pinSecret, "9.98877665544e11", "reflected_exp_pin", "reflected_pad_pin", "reflected_lead_exp_pin", "reflected_overbudget", "123456789123456789", "access_token", "opaque-unfamiliar-tok", "opaque-unfamiliar-tok2", `"token"`, "tenant_secret"} {
+		require.Contains(t, string(rm1.Body), `"benign_zero":0.00`)
+		for _, leaked := range []string{akSecret, pinSecret, "9.98877665544e11", "reflected_exp_pin", "reflected_pad_pin", "reflected_lead_exp_pin", "reflected_overbudget", "reflected_scale_frac", "reflected_scale_int", "reflected_zero_overflow", "123456789123456789", "access_token", "opaque-unfamiliar-tok", "opaque-unfamiliar-tok2", `"token"`, "tenant_secret"} {
 			require.NotContains(t, string(rm1.Body), leaked)
 		}
 
@@ -2020,7 +2023,8 @@ func TestDppsPinnedOpenAIModelsHTTP_AmbiguousCaseFoldedKeysAndNilService(t *test
 		require.False(t, liveM2)
 		require.True(t, compM2)
 		require.Contains(t, string(rm2.Body), `"max_output_tokens":128000`)
-		for _, leaked := range []string{akSecret, pinSecret, "9.98877665544e11", "reflected_exp_pin", "reflected_pad_pin", "reflected_lead_exp_pin", "reflected_overbudget", "123456789123456789", "access_token", "opaque-unfamiliar-tok", "opaque-unfamiliar-tok2", `"token"`, "tenant_secret"} {
+		require.Contains(t, string(rm2.Body), `"benign_zero":0.00`)
+		for _, leaked := range []string{akSecret, pinSecret, "9.98877665544e11", "reflected_exp_pin", "reflected_pad_pin", "reflected_lead_exp_pin", "reflected_overbudget", "reflected_scale_frac", "reflected_scale_int", "reflected_zero_overflow", "123456789123456789", "access_token", "opaque-unfamiliar-tok", "opaque-unfamiliar-tok2", `"token"`, "tenant_secret"} {
 			require.NotContains(t, string(rm2.Body), leaked)
 		}
 	})
@@ -2102,6 +2106,94 @@ func TestDppsPinnedOpenAIModelsHTTP_AmbiguousCaseFoldedKeysAndNilService(t *test
 		require.NoError(t, r1.err)
 		require.Equal(t, dppsLiveManifestAuthoritative, r1.outcome)
 		require.Empty(t, r1.ids)
+	})
+
+	t.Run("definitive_live_rejection_invalidates_per_account_cache_on_same_service", func(t *testing.T) {
+		seat := newPinnedCodexAccount(756, service.StatusActive, true, false)
+		seat.Type = service.AccountTypeOAuth
+		seat.Credentials = map[string]any{"access_token": "tok-ret-26", "chatgpt_account_id": "acct-ret-26"}
+		grp := &service.Group{ID: 756, Platform: service.PlatformOpenAI}
+		t.Cleanup(func() {
+			dppsDeleteCacheEntryForTest(dppsLiveModelsKeyForGroup(grp))
+		})
+
+		var mode atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch mode.Load() {
+			case 1:
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = w.Write([]byte(`{"error":{"message":"forbidden"}}`))
+			case 2:
+				_, _ = w.Write([]byte(`{"models":[{"slug":"gpt-6.3-replacement"}]}`))
+			case 3:
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = w.Write([]byte(`{"error":{"message":"retry later"}}`))
+			default:
+				_, _ = w.Write([]byte(`{"models":[{"slug":"gpt-6.3-retired"}]}`))
+			}
+		}))
+		defer srv.Close()
+		t.Setenv("SUB2API_TEST_CHATGPT_BASE_URL", srv.URL)
+
+		repo := codexModelsFailoverAccountRepo{accounts: []service.Account{seat}}
+		og := service.NewOpenAIGatewayService(
+			repo,
+			nil, nil, nil, nil, nil, nil, &config.Config{RunMode: config.RunModeSimple}, nil, nil, nil, nil, nil,
+			nil,
+			nil, nil, nil, nil, nil, nil, nil, nil,
+		)
+		h := &GatewayHandler{
+			gatewayService:       service.NewGatewayService(repo, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil),
+			openAIGatewayService: og,
+			maxAccountSwitches:   3,
+		}
+		doModelsHTTP := func() *httptest.ResponseRecorder {
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			c.Request = httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+			c.Set(string(middleware2.ContextKeyAPIKey), &service.APIKey{GroupID: &grp.ID, Group: grp})
+			h.Models(c)
+			return rec
+		}
+
+		// 1. Warm per-account + group caches with gpt-6.3-retired.
+		recWarm := doModelsHTTP()
+		require.Equal(t, http.StatusOK, recWarm.Code, recWarm.Body.String())
+		require.Contains(t, recWarm.Body.String(), `"gpt-6.3-retired"`)
+
+		// 2. Definitive live rejection invalidates per-account cache too.
+		mode.Store(1)
+		_, _, outDef, errDef := h.dppsObserveLiveOpenAIModelsWithMode(context.Background(), grp, true)
+		require.Error(t, errDef)
+		require.Equal(t, dppsLiveManifestDefinitive, outDef)
+
+		// 3. Even after group cache entry is evicted/pruned, sequential non-forceLive reads on the same service never serve stale gpt-6.3-retired.
+		dppsDeleteCacheEntryForTest(dppsLiveModelsKeyForGroup(grp))
+		idsAfter, _, outAfter, errAfter := h.dppsObserveLiveOpenAIModelsWithMode(context.Background(), grp, false)
+		require.Error(t, errAfter)
+		require.Equal(t, dppsLiveManifestDefinitive, outAfter)
+		require.Empty(t, idsAfter)
+		recBlocked := doModelsHTTP()
+		require.NotContains(t, recBlocked.Body.String(), `"gpt-6.3-retired"`)
+
+		// 4. Subsequent recovery serves new replacement cleanly via HTTP GET /v1/models.
+		dppsDeleteCacheEntryForTest(dppsLiveModelsKeyForGroup(grp))
+		mode.Store(2)
+		recRepl := doModelsHTTP()
+		require.Equal(t, http.StatusOK, recRepl.Code, recRepl.Body.String())
+		require.Contains(t, recRepl.Body.String(), `"gpt-6.3-replacement"`)
+		require.NotContains(t, recRepl.Body.String(), `"gpt-6.3-retired"`)
+
+		// 5. Control: retryable 503 does not evict a warm per-account cache entry.
+		mode.Store(3)
+		_, _, outRetry, errRetry := h.dppsObserveLiveOpenAIModelsWithMode(context.Background(), grp, true)
+		require.Error(t, errRetry)
+		require.Equal(t, dppsLiveManifestRetryable, outRetry)
+		dppsDeleteCacheEntryForTest(dppsLiveModelsKeyForGroup(grp))
+		idsCached, _, _, errCached := h.dppsObserveLiveOpenAIModelsWithMode(context.Background(), grp, false)
+		require.NoError(t, errCached)
+		require.Equal(t, []string{"gpt-6.3-replacement"}, idsCached)
 	})
 
 	t.Run("non_openai_early_return_filters_g17_slugs", func(t *testing.T) {

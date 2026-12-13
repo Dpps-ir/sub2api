@@ -1799,11 +1799,15 @@ func TestGPT61SolRejectsDisabledReasoningBeforeForwarding(t *testing.T) {
 		`{"model":"public","reasoning":{"effort":"minimal"}}`,
 		`{"model":"public","output_config":{"effort":"none"}}`,
 		`{"model":"public","thinking":{"type":"disabled"}}`,
-		`{"model":"gpt-6.1-sol-minimal"}`,
 	} {
 		require.Error(t, validateGPT61CompatRequest([]byte(body), "gpt-6.1-sol"))
 		require.NoError(t, validateGPT61CompatRequest([]byte(body), "gpt-6-sol"))
 	}
+	// Requested gpt-6.1-sol spelling never inherits legacy gpt-6-sol minimal/none allowance, even when mapped to gpt-6-sol;
+	// genuine legacy gpt-6-sol request with minimal effort remains permitted.
+	require.Error(t, validateGPT61CompatRequest([]byte(`{"model":"gpt-6.1-sol-minimal"}`), "gpt-6.1-sol"))
+	require.Error(t, validateGPT61CompatRequest([]byte(`{"model":"gpt-6.1-sol-minimal"}`), "gpt-6-sol"))
+	require.NoError(t, validateGPT61CompatRequest([]byte(`{"model":"gpt-6-sol","reasoning_effort":"minimal"}`), "gpt-6-sol"))
 	for _, field := range []string{`"reasoning_effort":"none"`, `"reasoning_effort":"minimal"`, `"tools":[{"type":"function","function":{"name":"lookup"}}]`} {
 		body := []byte(`{"model":"public",` + field + `,"messages":[{"role":"user","content":"hello"}]}`)
 		rec := httptest.NewRecorder()

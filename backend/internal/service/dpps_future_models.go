@@ -539,6 +539,28 @@ func (c *dppsServiceCatalogCache) renewIfVersion(key string, prevVersion, fetchS
 	return &copied, true
 }
 
+func (c *dppsServiceCatalogCache) invalidateIfNotSuperseded(key string, fetchSeq uint64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if cur, ok := c.entries[key]; ok && cur.fetchSeq > fetchSeq {
+		return
+	}
+	if c.keyFetchSeq != nil && c.keyFetchSeq[key] > fetchSeq {
+		return
+	}
+	if c.keyFetchSeq == nil {
+		c.keyFetchSeq = make(map[string]uint64)
+	}
+	if fetchSeq > c.keyFetchSeq[key] {
+		c.keyFetchSeq[key] = fetchSeq
+	}
+	delete(c.entries, key)
+}
+
+func dppsIsRetryableOrCanceledManifestErr(err error) bool {
+	return IsRetryableCodexModelsManifestError(err) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
+}
+
 func (c *dppsServiceCatalogCache) refreshLive(ctx context.Context, cacheKey string, fetch func(ctx context.Context, ifNoneMatch string) (*dppsCatalogEntry, error)) (*dppsCatalogEntry, bool, error) {
 	fetchSeq := c.beginFetchSeq(cacheKey)
 	defer c.endFetchSeq(cacheKey)
@@ -551,6 +573,9 @@ func (c *dppsServiceCatalogCache) refreshLive(ctx context.Context, cacheKey stri
 	defer cancel()
 	entry, err := fetch(fetchCtx, ifNoneMatch)
 	if err != nil {
+		if !dppsIsRetryableOrCanceledManifestErr(err) {
+			c.invalidateIfNotSuperseded(cacheKey, fetchSeq)
+		}
 		return nil, false, err
 	}
 	if entry == nil || entry.resp == nil {
@@ -584,6 +609,9 @@ func (c *dppsServiceCatalogCache) refreshAsync(cacheKey string, fetch func(ctx c
 		}
 		entry, err := fetch(bgCtx, ifNoneMatch)
 		if err != nil {
+			if !dppsIsRetryableOrCanceledManifestErr(err) {
+				c.invalidateIfNotSuperseded(cacheKey, fetchSeq)
+			}
 			return nil, err
 		}
 		if entry == nil || entry.resp == nil {
@@ -1069,22 +1097,34 @@ func dppsCanonicalJSONNumberStrings(raw string) ([]string, bool) {
 		return nil, false
 	}
 	cands := []string{s}
+	addCand := func(v string) {
+		for _, existing := range cands {
+			if existing == v {
+				return
+			}
+		}
+		cands = append(cands, v)
+	}
 	neg := false
-	switch s[0] {
-	case '-':
+	if s[0] == '-' {
 		neg = true
 		s = s[1:]
-	case '+':
-		s = s[1:]
+	}
+	if s == "" || s[0] == '+' {
+		return cands, false
 	}
 	mant := s
 	expStr := ""
+	hasExp := false
 	if i := strings.IndexAny(s, "eE"); i >= 0 {
+		hasExp = true
 		mant = s[:i]
 		expStr = s[i+1:]
 	}
 	intPart, fracPart := mant, ""
+	hasDot := false
 	if dot := strings.IndexByte(mant, '.'); dot >= 0 {
+		hasDot = true
 		intPart = mant[:dot]
 		fracPart = mant[dot+1:]
 	}
@@ -1096,13 +1136,17 @@ func dppsCanonicalJSONNumberStrings(raw string) ([]string, bool) {
 		}
 		return true
 	}
-	if (intPart == "" && fracPart == "") || !isDigits(intPart) || !isDigits(fracPart) {
+	if intPart == "" || !isDigits(intPart) || (len(intPart) > 1 && intPart[0] == '0') {
 		return cands, false
 	}
-	digits := intPart + fracPart
-	lead := len(digits) - len(strings.TrimLeft(digits, "0"))
-	nz := strings.TrimRight(digits[lead:], "0")
-	if expStr != "" {
+	if hasDot && (fracPart == "" || !isDigits(fracPart)) {
+		return cands, false
+	}
+	exp := 0
+	if hasExp {
+		if expStr == "" {
+			return cands, false
+		}
 		eBody := expStr
 		if eBody[0] == '+' || eBody[0] == '-' {
 			eBody = eBody[1:]
@@ -1110,23 +1154,41 @@ func dppsCanonicalJSONNumberStrings(raw string) ([]string, bool) {
 		if eBody == "" || !isDigits(eBody) {
 			return cands, false
 		}
+		v, err := strconv.Atoi(expStr)
+		if err != nil || v < -4352 || v > 4352 {
+			return cands, false
+		}
+		exp = v
 	}
+	scale := len(fracPart) - exp
+	if scale < 0 {
+		scale = 0
+	}
+	if scale > 256 {
+		return cands, false
+	}
+	digits := intPart + fracPart
+	lead := len(digits) - len(strings.TrimLeft(digits, "0"))
+	nz := strings.TrimRight(digits[lead:], "0")
 	if nz == "" {
-		if cands[0] != "0" {
-			cands = append(cands, "0")
+		if exp < -256 || exp > 256 {
+			return cands, false
+		}
+		if neg {
+			addCand("-0")
+		}
+		addCand("0")
+		if scale > 0 {
+			zs := "0." + strings.Repeat("0", scale)
+			addCand(zs)
+			if neg {
+				addCand("-" + zs)
+			}
 		}
 		return cands, true
 	}
 	if len(nz) > 256 {
 		return cands, false
-	}
-	exp := 0
-	if expStr != "" {
-		v, err := strconv.Atoi(expStr)
-		if err != nil {
-			return cands, false
-		}
-		exp = v
 	}
 	pos := len(intPart) - lead + exp
 	if pos < -256 || pos > 256 {
@@ -1140,20 +1202,22 @@ func dppsCanonicalJSONNumberStrings(raw string) ([]string, bool) {
 	} else {
 		dec = nz[:pos] + "." + nz[pos:]
 	}
-	if dot := strings.IndexByte(dec, '.'); dot >= 0 {
-		fp := strings.TrimRight(dec[dot+1:], "0")
-		if fp != "" {
-			dec = dec[:dot] + "." + fp
+	scaledDec := dec
+	if scale > 0 {
+		if dot := strings.IndexByte(scaledDec, '.'); dot >= 0 {
+			if fracLen := len(scaledDec) - (dot + 1); scale > fracLen {
+				scaledDec += strings.Repeat("0", scale-fracLen)
+			}
 		} else {
-			dec = dec[:dot]
+			scaledDec += "." + strings.Repeat("0", scale)
 		}
 	}
 	if neg && dec != "0" {
 		dec = "-" + dec
+		scaledDec = "-" + scaledDec
 	}
-	if dec != cands[0] {
-		cands = append(cands, dec)
-	}
+	addCand(dec)
+	addCand(scaledDec)
 	return cands, true
 }
 

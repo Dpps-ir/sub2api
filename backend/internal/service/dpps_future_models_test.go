@@ -5,6 +5,7 @@ package service
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"math/big"
 	"path/filepath"
@@ -588,4 +589,29 @@ func TestDppsServiceCatalogCache_Delayed304AndAsyncLiveFlag(t *testing.T) {
 	require.Equal(t, len(cBig.entries), len(cBig.keyVersion))
 	require.Empty(t, cBig.inFlight)
 	cBig.mu.Unlock()
+}
+
+func TestDppsCanonicalJSONNumberStrings_GrammarScaleAndZeroExponent(t *testing.T) {
+	for _, bad := range []string{"", "1e", "1.", ".5", "01", "+1", "1.2.3", "0e999999999", "0e257", "0e-257"} {
+		_, ok := dppsCanonicalJSONNumberStrings(bad)
+		require.False(t, ok, "expected fail-closed ok=false for %q", bad)
+	}
+
+	cFrac, ok := dppsCanonicalJSONNumberStrings("1.2300e-1")
+	require.True(t, ok)
+	require.Contains(t, cFrac, "0.123")
+	require.Contains(t, cFrac, "0.12300")
+	require.True(t, dppsNumberContainsAnySecret(json.Number("1.2300e-1"), []string{"12300"}))
+
+	cInt, ok := dppsCanonicalJSONNumberStrings("1.23400e3")
+	require.True(t, ok)
+	require.Contains(t, cInt, "1234")
+	require.Contains(t, cInt, "1234.00")
+	require.True(t, dppsNumberContainsAnySecret(json.Number("1.23400e3"), []string{"1234.00"}))
+
+	cZero, ok := dppsCanonicalJSONNumberStrings("0.00")
+	require.True(t, ok)
+	require.Contains(t, cZero, "0")
+	require.Contains(t, cZero, "0.00")
+	require.False(t, dppsNumberContainsAnySecret(json.Number("0.00"), []string{"12300", "1234.00"}))
 }
