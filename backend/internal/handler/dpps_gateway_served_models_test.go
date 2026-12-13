@@ -1953,17 +1953,18 @@ func TestDppsPinnedOpenAIModelsHTTP_AmbiguousCaseFoldedKeysAndNilService(t *test
 	t.Run("custom_header_and_cookie_and_metadata_secrets_never_cached_or_exposed", func(t *testing.T) {
 		hdrSecret := "aaaa-hdr-test-1111"
 		cookieSecret := "bbbb-cook-test-2222"
+		akSecret := "cccc-ak-test-3333"
 		seat := newPinnedCodexAccount(752, service.StatusActive, true, false)
 		seat.Credentials = map[string]any{
-			"api_key":                "cccc-ak-test-3333",
+			"api_key":                akSecret,
 			"base_url":               "https://custhdr.example/v1",
 			"custom_headers_enabled": true,
 			"custom_headers":         map[string]any{"X-Tenant-Auth": "Token " + hdrSecret, "Cookie": fmt.Sprintf(`sid="%s"`, cookieSecret)},
 		}
 		up := &codexModelsPinnedHTTPUpstream{
 			bodies: map[int64]string{
-				752: fmt.Sprintf(`{"object":"list","meta":%q,%q:%q,"data":[{"id":"gpt-6.3-safe","description":%q,%q:"leak","nested":{"ok":"clean"}},{"id":"gpt-6.3-dupnest","nested":{"note":%q,"note":"clean"}},{"id":%q},{"id":%q}]}`,
-					cookieSecret, hdrSecret, "val", "desc "+hdrSecret, hdrSecret, hdrSecret, hdrSecret, cookieSecret),
+				752: fmt.Sprintf(`{"object":"list","meta":%q,%q:%q,"root_%s":"ok","data":[{"id":"gpt-6.3-safe","description":%q,%q:"leak","nested":{"ok":"clean"}},{"id":"gpt-6.3-dupnest","nested":{"note":%q,"note":"clean"}},{"id":%q},{"id":%q}]}`,
+					cookieSecret, hdrSecret, "val", akSecret, "desc "+hdrSecret, hdrSecret, hdrSecret, hdrSecret, cookieSecret),
 			},
 		}
 		og := service.NewOpenAIGatewayService(
@@ -1980,6 +1981,8 @@ func TestDppsPinnedOpenAIModelsHTTP_AmbiguousCaseFoldedKeysAndNilService(t *test
 		require.Contains(t, string(r1.Body), "gpt-6.3-safe")
 		require.NotContains(t, string(r1.Body), hdrSecret)
 		require.NotContains(t, string(r1.Body), cookieSecret)
+		require.NotContains(t, string(r1.Body), akSecret)
+		require.NotContains(t, string(r1.Body), "root_")
 
 		// Warm cached read via handler /v1/models.
 		r2, live2, comp2, err2 := og.DppsFetchCodexModelsManifestWithCompleteness(context.Background(), &seat, "", "", false)
@@ -1989,6 +1992,8 @@ func TestDppsPinnedOpenAIModelsHTTP_AmbiguousCaseFoldedKeysAndNilService(t *test
 		require.Contains(t, string(r2.Body), "gpt-6.3-safe")
 		require.NotContains(t, string(r2.Body), hdrSecret)
 		require.NotContains(t, string(r2.Body), cookieSecret)
+		require.NotContains(t, string(r2.Body), akSecret)
+		require.NotContains(t, string(r2.Body), "root_")
 	})
 
 	t.Run("non_openai_early_return_filters_g17_slugs", func(t *testing.T) {

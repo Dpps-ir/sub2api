@@ -306,6 +306,7 @@ type dppsServiceCatalogCache struct {
 	entries      map[string]dppsCatalogEntry
 	keyVersion   map[string]uint64
 	keyFetchSeq  map[string]uint64
+	inFlight     map[string]int
 	nextOrder    uint64
 	nextFetchSeq uint64
 	refresh      singleflight.Group
@@ -374,11 +375,28 @@ func (c *dppsServiceCatalogCache) get(key string, now time.Time) (*dppsCatalogEn
 	return &copied, dppsCatalogCacheStale
 }
 
-func (c *dppsServiceCatalogCache) beginFetchSeq() uint64 {
+func (c *dppsServiceCatalogCache) beginFetchSeq(key string) uint64 {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.nextFetchSeq++
+	if c.inFlight == nil {
+		c.inFlight = make(map[string]int)
+	}
+	c.inFlight[key]++
 	return c.nextFetchSeq
+}
+
+func (c *dppsServiceCatalogCache) endFetchSeq(key string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.inFlight == nil {
+		return
+	}
+	if n := c.inFlight[key] - 1; n > 0 {
+		c.inFlight[key] = n
+	} else {
+		delete(c.inFlight, key)
+	}
 }
 
 func (c *dppsServiceCatalogCache) setLocked(key string, entry dppsCatalogEntry, now time.Time) dppsCatalogEntry {
@@ -418,13 +436,28 @@ func (c *dppsServiceCatalogCache) setLocked(key string, entry dppsCatalogEntry, 
 	entry.expiresAt = now.Add(openAIModelsCacheTTL)
 	entry.staleUntil = now.Add(openAIModelsCacheStaleTTL)
 	c.entries[key] = entry
-	if len(c.keyVersion) > openAIModelsCacheMaxEntries*4 {
-		c.keyVersion = make(map[string]uint64, len(c.entries)+1)
-		c.keyFetchSeq = make(map[string]uint64, len(c.entries)+1)
+	if len(c.keyVersion) > openAIModelsCacheMaxEntries*4 || len(c.keyFetchSeq) > openAIModelsCacheMaxEntries*4 {
+		nextVersions := make(map[string]uint64, len(c.entries)+len(c.inFlight)+1)
+		nextFetchSeqs := make(map[string]uint64, len(c.entries)+len(c.inFlight)+1)
 		for k, e := range c.entries {
-			c.keyVersion[k] = e.version
-			c.keyFetchSeq[k] = e.fetchSeq
+			nextVersions[k] = e.version
+			nextFetchSeqs[k] = e.fetchSeq
 		}
+		for k, inflight := range c.inFlight {
+			if inflight <= 0 {
+				continue
+			}
+			if _, ok := nextVersions[k]; !ok {
+				if v, hadV := c.keyVersion[k]; hadV {
+					nextVersions[k] = v
+				}
+			}
+			if curSeq := nextFetchSeqs[k]; c.keyFetchSeq[k] > curSeq {
+				nextFetchSeqs[k] = c.keyFetchSeq[k]
+			}
+		}
+		c.keyVersion = nextVersions
+		c.keyFetchSeq = nextFetchSeqs
 	}
 	c.keyVersion[key] = entry.version
 	if entry.fetchSeq > c.keyFetchSeq[key] {
@@ -443,10 +476,6 @@ func (c *dppsServiceCatalogCache) set(key string, entry dppsCatalogEntry, now ti
 }
 
 func (c *dppsServiceCatalogCache) setIfNotSuperseded(key string, fetchSeq uint64, entry dppsCatalogEntry, now time.Time) (*dppsCatalogEntry, bool) {
-	if entry.resp == nil || len(entry.resp.Body) > openAIModelsCacheBodyLimit {
-		copied := entry
-		return &copied, true
-	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if cur, ok := c.entries[key]; ok && cur.fetchSeq > fetchSeq {
@@ -456,6 +485,17 @@ func (c *dppsServiceCatalogCache) setIfNotSuperseded(key string, fetchSeq uint64
 	if c.keyFetchSeq != nil && c.keyFetchSeq[key] > fetchSeq {
 		copied := entry
 		return &copied, false
+	}
+	if entry.resp == nil || len(entry.resp.Body) > openAIModelsCacheBodyLimit {
+		if c.keyFetchSeq == nil {
+			c.keyFetchSeq = make(map[string]uint64)
+		}
+		if fetchSeq > c.keyFetchSeq[key] {
+			c.keyFetchSeq[key] = fetchSeq
+		}
+		delete(c.entries, key)
+		copied := entry
+		return &copied, true
 	}
 	entry.fetchSeq = fetchSeq
 	stored := c.setLocked(key, entry, now)
@@ -468,49 +508,36 @@ func (c *dppsServiceCatalogCache) renewIfVersion(key string, prevVersion, fetchS
 	if c.entries == nil {
 		c.entries = make(map[string]dppsCatalogEntry)
 	}
-	if cur, ok := c.entries[key]; ok {
-		if cur.version != prevVersion || cur.fetchSeq > fetchSeq {
-			copied := cur
-			return &copied, false
-		}
-		if fetchSeq > cur.fetchSeq {
-			cur.fetchSeq = fetchSeq
-		}
-		if c.keyFetchSeq == nil {
-			c.keyFetchSeq = make(map[string]uint64)
-		}
-		if cur.fetchSeq > c.keyFetchSeq[key] {
-			c.keyFetchSeq[key] = cur.fetchSeq
-		}
-		c.nextOrder++
-		cur.order = c.nextOrder
-		cur.expiresAt = now.Add(openAIModelsCacheTTL)
-		cur.staleUntil = now.Add(openAIModelsCacheStaleTTL)
-		c.entries[key] = cur
+	cur, ok := c.entries[key]
+	if !ok {
+		copied := fallback
+		return &copied, false
+	}
+	if cur.version != prevVersion || cur.fetchSeq > fetchSeq {
 		copied := cur
-		return &copied, true
-	}
-	if c.keyVersion != nil && c.keyVersion[key] != prevVersion {
-		copied := fallback
 		return &copied, false
 	}
-	if c.keyFetchSeq != nil && c.keyFetchSeq[key] > fetchSeq {
-		copied := fallback
-		return &copied, false
+	if fetchSeq > cur.fetchSeq {
+		cur.fetchSeq = fetchSeq
 	}
-	if fallback.resp == nil || len(fallback.resp.Body) > openAIModelsCacheBodyLimit {
-		copied := fallback
-		return &copied, false
+	if c.keyFetchSeq == nil {
+		c.keyFetchSeq = make(map[string]uint64)
 	}
-	if fetchSeq > fallback.fetchSeq {
-		fallback.fetchSeq = fetchSeq
+	if cur.fetchSeq > c.keyFetchSeq[key] {
+		c.keyFetchSeq[key] = cur.fetchSeq
 	}
-	stored := c.setLocked(key, fallback, now)
-	return &stored, true
+	c.nextOrder++
+	cur.order = c.nextOrder
+	cur.expiresAt = now.Add(openAIModelsCacheTTL)
+	cur.staleUntil = now.Add(openAIModelsCacheStaleTTL)
+	c.entries[key] = cur
+	copied := cur
+	return &copied, true
 }
 
 func (c *dppsServiceCatalogCache) refreshLive(ctx context.Context, cacheKey string, fetch func(ctx context.Context, ifNoneMatch string) (*dppsCatalogEntry, error)) (*dppsCatalogEntry, bool, error) {
-	fetchSeq := c.beginFetchSeq()
+	fetchSeq := c.beginFetchSeq(cacheKey)
+	defer c.endFetchSeq(cacheKey)
 	cached, state := c.get(cacheKey, time.Now())
 	ifNoneMatch := ""
 	if state != dppsCatalogCacheMiss && cached != nil && cached.resp != nil && !cached.resp.NotModified {
@@ -538,7 +565,8 @@ func (c *dppsServiceCatalogCache) refreshLive(ctx context.Context, cacheKey stri
 
 func (c *dppsServiceCatalogCache) refreshAsync(cacheKey string, fetch func(ctx context.Context, ifNoneMatch string) (*dppsCatalogEntry, error)) <-chan singleflight.Result {
 	return c.refresh.DoChan(cacheKey, func() (any, error) {
-		fetchSeq := c.beginFetchSeq()
+		fetchSeq := c.beginFetchSeq(cacheKey)
+		defer c.endFetchSeq(cacheKey)
 		cached, state := c.get(cacheKey, time.Now())
 		if state == dppsCatalogCacheFresh && cached != nil {
 			copied := *cached
@@ -1162,6 +1190,10 @@ func dppsSanitizeOpenAIModelsBody(rawBody []byte, fromManifest bool, secrets []s
 	}
 	for k, val := range envelope {
 		if k == field {
+			continue
+		}
+		if DppsIDContainsAnySecret(k, secrets) || dppsCredShapeRE.MatchString(k) {
+			delete(envelope, k)
 			continue
 		}
 		cleanedVal, scrubbed, verr := dppsSanitizeRawJSONPayload(val, "", false, secrets)

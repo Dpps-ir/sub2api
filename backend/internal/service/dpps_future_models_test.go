@@ -3,7 +3,9 @@
 package service
 
 import (
+	"bytes"
 	"context"
+	"fmt"
 	"math/big"
 	"path/filepath"
 	"strconv"
@@ -477,4 +479,96 @@ func TestDppsServiceCatalogCache_Delayed304AndAsyncLiveFlag(t *testing.T) {
 	require.True(t, ok)
 	require.False(t, cr.live)
 	require.False(t, calledFetch)
+
+	// 1. Same-version eviction: v1 evicted without v2 installed; delayed 304 must return live == false and NOT reinstall v1.
+	cSameEv := &dppsServiceCatalogCache{entries: make(map[string]dppsCatalogEntry)}
+	cSameEv.set(key, dppsCatalogEntry{
+		resp:         &OpenAIModelsResponse{Body: []byte(`{"models":[{"slug":"gpt-6.3-v1"}]}`), ETag: `"v1"`},
+		upstreamETag: `"up-v1"`,
+		complete:     true,
+	}, time.Now())
+	entSame := make(chan struct{})
+	relSame := make(chan struct{})
+	sameEvLive := make(chan bool, 1)
+	go func() {
+		_, live, err := cSameEv.refreshLive(context.Background(), key, func(context.Context, string) (*dppsCatalogEntry, error) {
+			close(entSame)
+			<-relSame
+			return &dppsCatalogEntry{resp: &OpenAIModelsResponse{NotModified: true}}, nil
+		})
+		require.NoError(t, err)
+		sameEvLive <- live
+	}()
+	<-entSame
+	cSameEv.mu.Lock()
+	delete(cSameEv.entries, key)
+	cSameEv.mu.Unlock()
+	close(relSame)
+	require.False(t, <-sameEvLive)
+	_, sameState := cSameEv.get(key, time.Now())
+	require.Equal(t, dppsCatalogCacheMiss, sameState)
+
+	// 2. Map compaction while an older 200 fetch is still in flight must preserve its keyFetchSeq fence.
+	cCompact := &dppsServiceCatalogCache{entries: make(map[string]dppsCatalogEntry)}
+	compKey := "acct-compact"
+	seq1 := cCompact.beginFetchSeq(compKey)
+	defer cCompact.endFetchSeq(compKey)
+	seq2 := cCompact.beginFetchSeq(compKey)
+	_, wroteSeq2 := cCompact.setIfNotSuperseded(compKey, seq2, dppsCatalogEntry{
+		resp: &OpenAIModelsResponse{Body: v2Body, ETag: `"v2"`},
+	}, time.Now())
+	cCompact.endFetchSeq(compKey)
+	require.True(t, wroteSeq2)
+	for i := 0; i <= openAIModelsCacheMaxEntries*4+10; i++ {
+		cCompact.set(fmt.Sprintf("filler-%d", i), dppsCatalogEntry{
+			resp: &OpenAIModelsResponse{Body: []byte(`{"models":[]}`)},
+		}, time.Now())
+	}
+	_, wroteLateSeq1 := cCompact.setIfNotSuperseded(compKey, seq1, dppsCatalogEntry{
+		resp: &OpenAIModelsResponse{Body: []byte(`{"models":[{"slug":"gpt-6.3-v1"}]}`), ETag: `"v1"`},
+	}, time.Now())
+	require.False(t, wroteLateSeq1)
+	_, compState := cCompact.get(compKey, time.Now())
+	require.Equal(t, dppsCatalogCacheMiss, compState)
+
+	// 3. Uncacheable oversized body:
+	// (a) older oversized finishing AFTER newer cacheable returns live == false and keeps newer entry resident;
+	cBig := &dppsServiceCatalogCache{entries: make(map[string]dppsCatalogEntry)}
+	bigKey := "acct-oversized"
+	bigBody := bytes.Repeat([]byte("a"), openAIModelsCacheBodyLimit+1)
+	bigSeq1 := cBig.beginFetchSeq(bigKey)
+	bigSeq2 := cBig.beginFetchSeq(bigKey)
+	_, wroteNew := cBig.setIfNotSuperseded(bigKey, bigSeq2, dppsCatalogEntry{
+		resp: &OpenAIModelsResponse{Body: v2Body, ETag: `"v2"`},
+	}, time.Now())
+	cBig.endFetchSeq(bigKey)
+	require.True(t, wroteNew)
+	_, wroteOldBig := cBig.setIfNotSuperseded(bigKey, bigSeq1, dppsCatalogEntry{
+		resp: &OpenAIModelsResponse{Body: bigBody, ETag: `"big"`},
+	}, time.Now())
+	cBig.endFetchSeq(bigKey)
+	require.False(t, wroteOldBig)
+	gotAfterBig, stateAfterBig := cBig.get(bigKey, time.Now())
+	require.Equal(t, dppsCatalogCacheFresh, stateAfterBig)
+	require.Equal(t, string(v2Body), string(gotAfterBig.resp.Body))
+
+	// (b) newer oversized finishing BEFORE older normal clears stale entry, returns live == true, and older normal returns live == false.
+	bigKeyB := "acct-oversized-b"
+	bSeq1 := cBig.beginFetchSeq(bigKeyB)
+	defer cBig.endFetchSeq(bigKeyB)
+	cBig.set(bigKeyB, dppsCatalogEntry{resp: &OpenAIModelsResponse{Body: []byte(`{"models":[{"slug":"stale"}]}`)}}, time.Now())
+	bSeq2 := cBig.beginFetchSeq(bigKeyB)
+	_, wroteNewBig := cBig.setIfNotSuperseded(bigKeyB, bSeq2, dppsCatalogEntry{
+		resp: &OpenAIModelsResponse{Body: bigBody, ETag: `"big2"`},
+	}, time.Now())
+	cBig.endFetchSeq(bigKeyB)
+	require.True(t, wroteNewBig)
+	_, clearedState := cBig.get(bigKeyB, time.Now())
+	require.Equal(t, dppsCatalogCacheMiss, clearedState)
+	_, wroteLateNormal := cBig.setIfNotSuperseded(bigKeyB, bSeq1, dppsCatalogEntry{
+		resp: &OpenAIModelsResponse{Body: []byte(`{"models":[{"slug":"old"}]}`)},
+	}, time.Now())
+	require.False(t, wroteLateNormal)
+	_, bFinalState := cBig.get(bigKeyB, time.Now())
+	require.Equal(t, dppsCatalogCacheMiss, bFinalState)
 }
