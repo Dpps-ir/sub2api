@@ -1955,6 +1955,8 @@ func TestDppsPinnedOpenAIModelsHTTP_AmbiguousCaseFoldedKeysAndNilService(t *test
 		cookieSecret := "bbbb-cook-test-2222"
 		akSecret := "cccc-ak-test-3333"
 		pinSecret := "998877665544"
+		bareTokKey := "token"
+		bareTokVal := "opaque-unfamiliar-tok2"
 		seat := newPinnedCodexAccount(752, service.StatusActive, true, false)
 		seat.Credentials = map[string]any{
 			"api_key":                akSecret,
@@ -1964,10 +1966,10 @@ func TestDppsPinnedOpenAIModelsHTTP_AmbiguousCaseFoldedKeysAndNilService(t *test
 		}
 		up := &codexModelsPinnedHTTPUpstream{
 			bodies: map[int64]string{
-				752: fmt.Sprintf(`{"object":"list","meta":%q,%q:%q,"root_%s":"ok","access_token":"opaque-unfamiliar-tok","reflected_pin":%s,"data":[{"id":"gpt-6.3-safe","max_output_tokens":128000,"access_token":"opaque-unfamiliar-tok","tenant_secret":12345,"reflected_pin":%s,"description":%q,%q:"leak","nested":{"ok":"clean"}},{"id":"gpt-6.3-dupnest","nested":{"note":%q,"note":"clean"}},{"id":%q},{"id":%q}]}`,
-					cookieSecret, hdrSecret, "val", akSecret, pinSecret, pinSecret, "desc "+hdrSecret, hdrSecret, hdrSecret, hdrSecret, cookieSecret),
-				753: fmt.Sprintf(`{"object":"list","root_%s":"ok","access_token":"opaque-unfamiliar-tok","reflected_pin":%s,"models":[{"slug":"gpt-6.3-safe","context_window":400000,"max_output_tokens":128000,"access_token":"opaque-unfamiliar-tok","tenant_secret":12345,"reflected_pin":%s}]}`,
-					akSecret, pinSecret, pinSecret),
+				752: fmt.Sprintf(`{"object":"list","meta":%q,%q:%q,"root_%s":"ok","access_token":"opaque-unfamiliar-tok",%q:%q,"reflected_pin":%s,"reflected_exp_pin":9.98877665544e11,"data":[{"id":"gpt-6.3-safe","max_output_tokens":128000,"access_token":"opaque-unfamiliar-tok",%q:%q,"tenant_secret":12345,"reflected_pin":%s,"reflected_exp_pin":9.98877665544e11,"description":%q,%q:"leak","nested":{"ok":"clean"}},{"id":"gpt-6.3-dupnest","nested":{"note":%q,"note":"clean"}},{"id":%q},{"id":%q}]}`,
+					cookieSecret, hdrSecret, "val", akSecret, bareTokKey, bareTokVal, pinSecret, bareTokKey, bareTokVal, pinSecret, "desc "+hdrSecret, hdrSecret, hdrSecret, hdrSecret, cookieSecret),
+				753: fmt.Sprintf(`{"object":"list","root_%s":"ok","access_token":"opaque-unfamiliar-tok",%q:%q,"reflected_pin":%s,"reflected_exp_pin":9.98877665544e11,"models":[{"slug":"gpt-6.3-safe","context_window":400000,"max_output_tokens":128000,"access_token":"opaque-unfamiliar-tok",%q:%q,"tenant_secret":12345,"reflected_pin":%s,"reflected_exp_pin":9.98877665544e11}]}`,
+					akSecret, bareTokKey, bareTokVal, pinSecret, bareTokKey, bareTokVal, pinSecret),
 			},
 		}
 		og := service.NewOpenAIGatewayService(
@@ -1983,14 +1985,9 @@ func TestDppsPinnedOpenAIModelsHTTP_AmbiguousCaseFoldedKeysAndNilService(t *test
 		require.False(t, comp1)
 		require.Contains(t, string(r1.Body), "gpt-6.3-safe")
 		require.Contains(t, string(r1.Body), `"context_window":272000`)
-		require.NotContains(t, string(r1.Body), hdrSecret)
-		require.NotContains(t, string(r1.Body), cookieSecret)
-		require.NotContains(t, string(r1.Body), akSecret)
-		require.NotContains(t, string(r1.Body), pinSecret)
-		require.NotContains(t, string(r1.Body), "root_")
-		require.NotContains(t, string(r1.Body), "access_token")
-		require.NotContains(t, string(r1.Body), "opaque-unfamiliar-tok")
-		require.NotContains(t, string(r1.Body), "tenant_secret")
+		for _, leaked := range []string{hdrSecret, cookieSecret, akSecret, pinSecret, "9.98877665544e11", "reflected_exp_pin", "root_", "access_token", "opaque-unfamiliar-tok", "opaque-unfamiliar-tok2", `"token"`, "tenant_secret"} {
+			require.NotContains(t, string(r1.Body), leaked)
+		}
 
 		// Warm cached read via handler /v1/models.
 		r2, live2, comp2, err2 := og.DppsFetchCodexModelsManifestWithCompleteness(context.Background(), &seat, "", "", false)
@@ -1999,14 +1996,9 @@ func TestDppsPinnedOpenAIModelsHTTP_AmbiguousCaseFoldedKeysAndNilService(t *test
 		require.False(t, comp2)
 		require.Contains(t, string(r2.Body), "gpt-6.3-safe")
 		require.Contains(t, string(r2.Body), `"context_window":272000`)
-		require.NotContains(t, string(r2.Body), hdrSecret)
-		require.NotContains(t, string(r2.Body), cookieSecret)
-		require.NotContains(t, string(r2.Body), akSecret)
-		require.NotContains(t, string(r2.Body), pinSecret)
-		require.NotContains(t, string(r2.Body), "root_")
-		require.NotContains(t, string(r2.Body), "access_token")
-		require.NotContains(t, string(r2.Body), "opaque-unfamiliar-tok")
-		require.NotContains(t, string(r2.Body), "tenant_secret")
+		for _, leaked := range []string{hdrSecret, cookieSecret, akSecret, pinSecret, "9.98877665544e11", "reflected_exp_pin", "root_", "access_token", "opaque-unfamiliar-tok", "opaque-unfamiliar-tok2", `"token"`, "tenant_secret"} {
+			require.NotContains(t, string(r2.Body), leaked)
+		}
 
 		// Native manifest read (cold + warm): preserves max_output_tokens while dropping sensitive field names and numeric secrets.
 		seatNative := seat
@@ -2016,22 +2008,18 @@ func TestDppsPinnedOpenAIModelsHTTP_AmbiguousCaseFoldedKeysAndNilService(t *test
 		require.True(t, liveM1)
 		require.True(t, compM1)
 		require.Contains(t, string(rm1.Body), `"max_output_tokens":128000`)
-		require.NotContains(t, string(rm1.Body), akSecret)
-		require.NotContains(t, string(rm1.Body), pinSecret)
-		require.NotContains(t, string(rm1.Body), "access_token")
-		require.NotContains(t, string(rm1.Body), "opaque-unfamiliar-tok")
-		require.NotContains(t, string(rm1.Body), "tenant_secret")
+		for _, leaked := range []string{akSecret, pinSecret, "9.98877665544e11", "reflected_exp_pin", "access_token", "opaque-unfamiliar-tok", "opaque-unfamiliar-tok2", `"token"`, "tenant_secret"} {
+			require.NotContains(t, string(rm1.Body), leaked)
+		}
 
 		rm2, liveM2, compM2, errM2 := og.DppsFetchCodexModelsManifestWithCompleteness(context.Background(), &seatNative, "", "", false)
 		require.NoError(t, errM2)
 		require.False(t, liveM2)
 		require.True(t, compM2)
 		require.Contains(t, string(rm2.Body), `"max_output_tokens":128000`)
-		require.NotContains(t, string(rm2.Body), akSecret)
-		require.NotContains(t, string(rm2.Body), pinSecret)
-		require.NotContains(t, string(rm2.Body), "access_token")
-		require.NotContains(t, string(rm2.Body), "opaque-unfamiliar-tok")
-		require.NotContains(t, string(rm2.Body), "tenant_secret")
+		for _, leaked := range []string{akSecret, pinSecret, "9.98877665544e11", "reflected_exp_pin", "access_token", "opaque-unfamiliar-tok", "opaque-unfamiliar-tok2", `"token"`, "tenant_secret"} {
+			require.NotContains(t, string(rm2.Body), leaked)
+		}
 	})
 
 	t.Run("non_openai_early_return_filters_g17_slugs", func(t *testing.T) {

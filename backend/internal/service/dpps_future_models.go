@@ -1041,7 +1041,7 @@ func dppsDecodeStrictJSONPayload(raw json.RawMessage) (any, error) {
 	return v, nil
 }
 
-var dppsSensitiveJSONFieldNameRE = regexp.MustCompile(`(?i)^(?:x[_-]?)?(?:access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|session[_-]?token|bearer[_-]?token|csrf[_-]?token|oauth[_-]?token|api[_-]?key|secret[_-]?key|private[_-]?key|signing[_-]?key|encryption[_-]?key|master[_-]?key|client[_-]?secret|webhook[_-]?secret|shared[_-]?secret|secret|secrets|password|passwd|pwd|credential|credentials|authorization|proxy[_-]?authorization|cookie|set[_-]?cookie|headers|custom[_-]?headers)$`)
+var dppsSensitiveJSONFieldNameRE = regexp.MustCompile(`(?i)^(?:x[_-]?)?(?:token|jwt|bearer|apikey|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|session[_-]?token|bearer[_-]?token|csrf[_-]?token|oauth[_-]?token|api[_-]?key|secret[_-]?key|private[_-]?key|signing[_-]?key|encryption[_-]?key|master[_-]?key|client[_-]?secret|webhook[_-]?secret|shared[_-]?secret|secret|secrets|password|passwd|pwd|credential|credentials|authorization|proxy[_-]?authorization|cookie|set[_-]?cookie|headers|custom[_-]?headers)$`)
 
 func dppsIsSensitiveJSONFieldName(k string) bool {
 	lk := strings.ToLower(strings.TrimSpace(k))
@@ -1051,8 +1051,122 @@ func dppsIsSensitiveJSONFieldName(k string) bool {
 	if dppsSensitiveJSONFieldNameRE.MatchString(lk) {
 		return true
 	}
-	for _, suf := range []string{"_secret", "-secret", "_password", "-password", "_passwd", "-passwd", "_api_key", "-api-key", "_access_token", "-access-token", "_refresh_token", "-refresh-token", "_auth_token", "-auth-token", "_session_token", "-session-token", "_private_key", "-private-key", "_cookie", "-cookie"} {
+	if (strings.HasSuffix(lk, "_token") || strings.HasSuffix(lk, "-token")) &&
+		!strings.HasSuffix(lk, "_per_token") && !strings.HasSuffix(lk, "-per-token") {
+		return true
+	}
+	for _, suf := range []string{"_jwt", "-jwt", "_bearer", "-bearer", "_apikey", "-apikey", "_secret", "-secret", "_password", "-password", "_passwd", "-passwd", "_api_key", "-api-key", "_private_key", "-private-key", "_cookie", "-cookie"} {
 		if strings.HasSuffix(lk, suf) {
+			return true
+		}
+	}
+	return false
+}
+
+func dppsCanonicalJSONNumberStrings(raw string) []string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return nil
+	}
+	cands := []string{s}
+	neg := false
+	switch s[0] {
+	case '-':
+		neg = true
+		s = s[1:]
+	case '+':
+		s = s[1:]
+	}
+	mant := s
+	expStr := ""
+	if i := strings.IndexAny(s, "eE"); i >= 0 {
+		mant = s[:i]
+		expStr = s[i+1:]
+	}
+	intPart, fracPart := mant, ""
+	if dot := strings.IndexByte(mant, '.'); dot >= 0 {
+		intPart = mant[:dot]
+		fracPart = mant[dot+1:]
+	}
+	if intPart == "" && fracPart == "" {
+		return cands
+	}
+	isDigits := func(v string) bool {
+		for i := 0; i < len(v); i++ {
+			if v[i] < '0' || v[i] > '9' {
+				return false
+			}
+		}
+		return true
+	}
+	if !isDigits(intPart) || !isDigits(fracPart) {
+		return cands
+	}
+	digits := intPart + fracPart
+	if len(digits) == 0 || len(digits) > 256 {
+		return cands
+	}
+	exp := 0
+	expOverflow := false
+	if expStr != "" {
+		eBody := expStr
+		if eBody[0] == '+' || eBody[0] == '-' {
+			eBody = eBody[1:]
+		}
+		if eBody == "" || !isDigits(eBody) {
+			return cands
+		}
+		v, err := strconv.Atoi(expStr)
+		if err != nil {
+			expOverflow = true
+		} else {
+			exp = v
+		}
+	}
+	pos := len(intPart) + exp
+	if expOverflow || pos < -256 || pos > 256 {
+		if sig := strings.TrimRight(strings.TrimLeft(digits, "0"), "0"); sig != "" {
+			cands = append(cands, sig)
+		}
+		return cands
+	}
+	var dec string
+	if pos <= 0 {
+		dec = "0." + strings.Repeat("0", -pos) + digits
+	} else if pos >= len(digits) {
+		dec = digits + strings.Repeat("0", pos-len(digits))
+	} else {
+		dec = digits[:pos] + "." + digits[pos:]
+	}
+	if dot := strings.IndexByte(dec, '.'); dot >= 0 {
+		ip := strings.TrimLeft(dec[:dot], "0")
+		if ip == "" {
+			ip = "0"
+		}
+		fp := strings.TrimRight(dec[dot+1:], "0")
+		if fp != "" {
+			dec = ip + "." + fp
+		} else {
+			dec = ip
+		}
+	} else {
+		dec = strings.TrimLeft(dec, "0")
+		if dec == "" {
+			dec = "0"
+		}
+	}
+	if neg && dec != "0" {
+		dec = "-" + dec
+	}
+	if dec != cands[0] {
+		cands = append(cands, dec)
+	}
+	return cands
+}
+
+func dppsNumberContainsAnySecret(num json.Number, secrets []string) bool {
+	for _, cand := range dppsCanonicalJSONNumberStrings(num.String()) {
+		if DppsIDContainsAnySecret(cand, secrets) {
 			return true
 		}
 	}
@@ -1067,7 +1181,7 @@ func dppsSanitizeJSONValue(v any, idField string, isRootItem bool, secrets []str
 		}
 		return tv, false
 	case json.Number:
-		if DppsIDContainsAnySecret(tv.String(), secrets) {
+		if dppsNumberContainsAnySecret(tv, secrets) {
 			return nil, true
 		}
 		return tv, false
