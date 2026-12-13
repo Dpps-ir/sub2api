@@ -1430,6 +1430,251 @@ func TestDppsPinnedOpenAIModelsHTTP_FreshnessAndCredentialFiltering(t *testing.T
 	}
 	require.NoError(t, json.Unmarshal(w4.Body.Bytes(), &single))
 	require.Equal(t, "gpt-6.3-astra", single.ID)
+
+	// Short (<4 byte) effective custom authentication header values must be filtered on exact match on both cold and warm GET /v1/models.
+	shortSeat := newPinnedCodexAccount(720, service.StatusActive, true, false)
+	shortSeat.Credentials["header_override_enabled"] = true
+	shortSeat.Credentials["header_overrides"] = map[string]string{"x-tenant-auth": "k9x"}
+	var shortCalls atomic.Int32
+	var gotTenantHeader atomic.Value
+	shortUp := &dppsScriptedUpstream{fn: func(req *http.Request) (*http.Response, error) {
+		shortCalls.Add(1)
+		for k, vs := range req.Header {
+			if strings.EqualFold(k, "x-tenant-auth") && len(vs) > 0 {
+				gotTenantHeader.Store(vs[0])
+			}
+		}
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(`{"object":"list","data":[{"id":"k9x","created":1,"owned_by":"openai"},{"id":"gpt-6.3-astra","created":2,"owned_by":"openai"}]}`)),
+		}, nil
+	}}
+	shortSvc := dppsNewCustomPinnedOpenAISvc([]service.Account{shortSeat}, shortUp)
+	shortHandler := &GatewayHandler{openAIGatewayService: shortSvc, maxAccountSwitches: 3}
+	shortGrp := &service.Group{
+		ID:       720,
+		Platform: service.PlatformOpenAI,
+		CodexModelsManifestConfig: service.GroupCodexModelsManifestConfig{
+			Enabled:    true,
+			AccountIDs: []int64{720},
+		},
+	}
+	doShortHTTP := func() *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		ctxGin, _ := gin.CreateTestContext(rec)
+		ctxGin.Request = httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+		ctxGin.Set(string(middleware2.ContextKeyAPIKey), &service.APIKey{GroupID: &shortGrp.ID, Group: shortGrp})
+		shortHandler.Models(ctxGin)
+		return rec
+	}
+	recShortCold := doShortHTTP()
+	require.Equal(t, http.StatusOK, recShortCold.Code, recShortCold.Body.String())
+	require.Equal(t, "k9x", gotTenantHeader.Load())
+	require.Equal(t, "false", recShortCold.Header().Get("X-Models-Authoritative"))
+	require.Contains(t, recShortCold.Body.String(), `"gpt-6.3-astra"`)
+	require.NotContains(t, recShortCold.Body.String(), `"k9x"`)
+	recShortWarm := doShortHTTP()
+	require.Equal(t, http.StatusOK, recShortWarm.Code, recShortWarm.Body.String())
+	require.Equal(t, "false", recShortWarm.Header().Get("X-Models-Authoritative"))
+	require.Contains(t, recShortWarm.Body.String(), `"gpt-6.3-astra"`)
+	require.NotContains(t, recShortWarm.Body.String(), `"k9x"`)
+	require.EqualValues(t, 1, shortCalls.Load())
+}
+
+type dppsHookListRepo struct {
+	codexModelsFailoverAccountRepo
+	onList func()
+}
+
+func (r *dppsHookListRepo) ListByGroup(ctx context.Context, groupID int64) ([]service.Account, error) {
+	if r.onList != nil {
+		r.onList()
+	}
+	return r.codexModelsFailoverAccountRepo.ListByGroup(ctx, groupID)
+}
+
+func TestDppsPinnedOpenAIModelsHTTP_OverlappingRejectionBlocksRetiredBody(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	t.Run("delayed_200_superseded_by_definitive_403_returns_503_without_retired_body", func(t *testing.T) {
+		seat := newPinnedCodexAccount(721, service.StatusActive, true, false)
+		grp := &service.Group{
+			ID:       721,
+			Platform: service.PlatformOpenAI,
+			CodexModelsManifestConfig: service.GroupCodexModelsManifestConfig{
+				Enabled:    true,
+				AccountIDs: []int64{721},
+			},
+		}
+		started200 := make(chan struct{})
+		release200 := make(chan struct{})
+		var releaseOnce sync.Once
+		closeRelease := func() {
+			releaseOnce.Do(func() { close(release200) })
+		}
+		defer closeRelease()
+
+		var callNum atomic.Int32
+		up := &dppsScriptedUpstream{fn: func(_ *http.Request) (*http.Response, error) {
+			if callNum.Add(1) == 1 {
+				close(started200)
+				<-release200
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`{"object":"list","data":[{"id":"gpt-6.3-retired","owned_by":"openai"}]}`)),
+				}, nil
+			}
+			return &http.Response{
+				StatusCode: http.StatusForbidden,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(`{"error":{"message":"forbidden"}}`)),
+			}, nil
+		}}
+		svc := dppsNewCustomPinnedOpenAISvc([]service.Account{seat}, up)
+		h := &GatewayHandler{openAIGatewayService: svc, maxAccountSwitches: 3}
+
+		rec1 := httptest.NewRecorder()
+		done1 := make(chan struct{})
+		go func() {
+			defer close(done1)
+			c1, _ := gin.CreateTestContext(rec1)
+			c1.Request = httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+			c1.Set(string(middleware2.ContextKeyAPIKey), &service.APIKey{GroupID: &grp.ID, Group: grp})
+			h.Models(c1)
+		}()
+		<-started200
+
+		_, _, _, liveErr := svc.DppsFetchPinnedOpenAIModelsListLive(context.Background(), grp, 3)
+		require.Error(t, liveErr)
+
+		closeRelease()
+		<-done1
+		require.Equal(t, http.StatusServiceUnavailable, rec1.Code, rec1.Body.String())
+		require.Equal(t, "false", rec1.Header().Get("X-Models-Authoritative"))
+		require.NotContains(t, rec1.Body.String(), "gpt-6.3-retired")
+	})
+
+	t.Run("delayed_304_superseded_by_definitive_403_returns_503_without_retired_body", func(t *testing.T) {
+		seat := newPinnedCodexAccount(722, service.StatusActive, true, false)
+		grp := &service.Group{
+			ID:       722,
+			Platform: service.PlatformOpenAI,
+			CodexModelsManifestConfig: service.GroupCodexModelsManifestConfig{
+				Enabled:    true,
+				AccountIDs: []int64{722},
+			},
+		}
+		var clockUnix atomic.Int64
+		baseTime := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+		clockUnix.Store(baseTime.UnixNano())
+
+		started304 := make(chan struct{})
+		release304 := make(chan struct{})
+		var releaseOnce sync.Once
+		closeRelease := func() {
+			releaseOnce.Do(func() { close(release304) })
+		}
+		defer closeRelease()
+
+		r1bRepoEntered := make(chan struct{})
+		var trackR1b atomic.Bool
+		repo := &dppsHookListRepo{
+			codexModelsFailoverAccountRepo: codexModelsFailoverAccountRepo{accounts: []service.Account{seat}},
+			onList: func() {
+				if trackR1b.CompareAndSwap(true, false) {
+					close(r1bRepoEntered)
+				}
+			},
+		}
+		var calls atomic.Int32
+		var gotIfNoneMatch atomic.Value
+		up := &dppsScriptedUpstream{fn: func(req *http.Request) (*http.Response, error) {
+			n := calls.Add(1)
+			switch n {
+			case 1:
+				h1 := make(http.Header)
+				h1.Set("Content-Type", "application/json")
+				h1.Set("ETag", `"up-v1"`)
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     h1,
+					Body:       io.NopCloser(strings.NewReader(`{"object":"list","data":[{"id":"gpt-6.3-retired","owned_by":"openai"}]}`)),
+				}, nil
+			case 2:
+				gotIfNoneMatch.Store(req.Header.Get("If-None-Match"))
+				close(started304)
+				<-release304
+				return &http.Response{
+					StatusCode: http.StatusNotModified,
+					Header:     http.Header{},
+					Body:       io.NopCloser(strings.NewReader("")),
+				}, nil
+			default:
+				return &http.Response{
+					StatusCode: http.StatusForbidden,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`{"error":{"message":"forbidden"}}`)),
+				}, nil
+			}
+		}}
+		svc := service.NewOpenAIGatewayService(
+			repo,
+			nil, nil, nil, nil, nil, nil, &config.Config{RunMode: config.RunModeSimple},
+			nil, nil, nil, nil, nil, up,
+			nil, nil, nil, nil, nil, nil, nil, nil,
+		)
+		svc.DppsSetCatalogCacheNow(func() time.Time { return time.Unix(0, clockUnix.Load()) })
+		h := &GatewayHandler{openAIGatewayService: svc, maxAccountSwitches: 3}
+
+		// Warm v1 cache.
+		recWarm := httptest.NewRecorder()
+		cWarm, _ := gin.CreateTestContext(recWarm)
+		cWarm.Request = httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+		cWarm.Set(string(middleware2.ContextKeyAPIKey), &service.APIKey{GroupID: &grp.ID, Group: grp})
+		h.Models(cWarm)
+		require.Equal(t, http.StatusOK, recWarm.Code)
+		require.Contains(t, recWarm.Body.String(), `"gpt-6.3-retired"`)
+
+		// Stale read triggers background refreshAsync sending If-None-Match: "up-v1".
+		clockUnix.Store(baseTime.Add(2 * time.Minute).UnixNano())
+		recStale := httptest.NewRecorder()
+		cStale, _ := gin.CreateTestContext(recStale)
+		cStale.Request = httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+		cStale.Set(string(middleware2.ContextKeyAPIKey), &service.APIKey{GroupID: &grp.ID, Group: grp})
+		h.Models(cStale)
+		require.Equal(t, http.StatusOK, recStale.Code)
+		<-started304
+
+		// Advance past staleUntil so an HTTP GET /v1/models caller misses cache and joins the in-flight 304 singleflight.
+		clockUnix.Store(baseTime.Add(2 * time.Hour).UnixNano())
+		trackR1b.Store(true)
+		rec1b := httptest.NewRecorder()
+		done1b := make(chan struct{})
+		go func() {
+			defer close(done1b)
+			c1b, _ := gin.CreateTestContext(rec1b)
+			c1b.Request = httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+			c1b.Set(string(middleware2.ContextKeyAPIKey), &service.APIKey{GroupID: &grp.ID, Group: grp})
+			h.Models(c1b)
+		}()
+		<-r1bRepoEntered
+		time.Sleep(15 * time.Millisecond)
+
+		// Concurrent forceLive fetch receives definitive 403 and invalidates cache with keyRejectedSeq.
+		_, _, _, liveErr := svc.DppsFetchPinnedOpenAIModelsListLive(context.Background(), grp, 3)
+		require.Error(t, liveErr)
+
+		// Unblock delayed 304: HTTP GET /v1/models waiter must receive 503 and NOT gpt-6.3-retired.
+		closeRelease()
+		<-done1b
+		require.Equal(t, `"up-v1"`, gotIfNoneMatch.Load())
+		require.EqualValues(t, 3, calls.Load())
+		require.Equal(t, http.StatusServiceUnavailable, rec1b.Code, rec1b.Body.String())
+		require.Equal(t, "false", rec1b.Header().Get("X-Models-Authoritative"))
+		require.NotContains(t, rec1b.Body.String(), "gpt-6.3-retired")
+	})
 }
 
 type dppsStaticGroupRepo struct {
@@ -2194,6 +2439,124 @@ func TestDppsPinnedOpenAIModelsHTTP_AmbiguousCaseFoldedKeysAndNilService(t *test
 		idsCached, _, _, errCached := h.dppsObserveLiveOpenAIModelsWithMode(context.Background(), grp, false)
 		require.NoError(t, errCached)
 		require.Equal(t, []string{"gpt-6.3-replacement"}, idsCached)
+	})
+
+	t.Run("stale_read_background_403_invalidates_group_cache_before_503", func(t *testing.T) {
+		seat := newPinnedCodexAccount(757, service.StatusActive, true, false)
+		seat.Type = service.AccountTypeOAuth
+		seat.Credentials = map[string]any{"access_token": "tok-bg403-27", "chatgpt_account_id": "acct-bg403-27"}
+		grp := &service.Group{ID: 757, Platform: service.PlatformOpenAI}
+		grpKey := dppsLiveModelsKeyForGroup(grp)
+		t.Cleanup(func() {
+			dppsDeleteCacheEntryForTest(grpKey)
+		})
+
+		var mode atomic.Int32
+		started403 := make(chan struct{})
+		release403 := make(chan struct{})
+		var startOnce, relOnce sync.Once
+		closeRel403 := func() {
+			relOnce.Do(func() { close(release403) })
+		}
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch mode.Load() {
+			case 1:
+				startOnce.Do(func() { close(started403) })
+				<-release403
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = w.Write([]byte(`{"error":{"message":"forbidden"}}`))
+			case 2:
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = w.Write([]byte(`{"error":{"message":"retry later"}}`))
+			case 3:
+				w.Header().Set("ETag", `"v2"`)
+				_, _ = w.Write([]byte(`{"models":[{"slug":"gpt-6.3-replacement"}]}`))
+			default:
+				w.Header().Set("ETag", `"v1"`)
+				_, _ = w.Write([]byte(`{"models":[{"slug":"gpt-6.3-retired"}]}`))
+			}
+		}))
+		defer srv.Close()
+		defer closeRel403()
+		t.Setenv("SUB2API_TEST_CHATGPT_BASE_URL", srv.URL)
+
+		var clockUnix atomic.Int64
+		baseTime := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+		clockUnix.Store(baseTime.UnixNano())
+
+		repo := codexModelsFailoverAccountRepo{accounts: []service.Account{seat}}
+		og := service.NewOpenAIGatewayService(
+			repo,
+			nil, nil, nil, nil, nil, nil, &config.Config{RunMode: config.RunModeSimple}, nil, nil, nil, nil, nil,
+			nil,
+			nil, nil, nil, nil, nil, nil, nil, nil,
+		)
+		og.DppsSetCatalogCacheNow(func() time.Time { return time.Unix(0, clockUnix.Load()) })
+		h := &GatewayHandler{
+			gatewayService:       service.NewGatewayService(repo, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil),
+			openAIGatewayService: og,
+			maxAccountSwitches:   3,
+		}
+		doModelsHTTP := func() *httptest.ResponseRecorder {
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			c.Request = httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+			c.Set(string(middleware2.ContextKeyAPIKey), &service.APIKey{GroupID: &grp.ID, Group: grp})
+			h.Models(c)
+			return rec
+		}
+
+		// 1. Warm per-account + group caches with gpt-6.3-retired.
+		recWarm := doModelsHTTP()
+		require.Equal(t, http.StatusOK, recWarm.Code, recWarm.Body.String())
+		require.Contains(t, recWarm.Body.String(), `"gpt-6.3-retired"`)
+		peekWarm, hasWarm := dppsPeekCacheEntryForTest(grpKey)
+		require.True(t, hasWarm)
+		require.Contains(t, peekWarm, "gpt-6.3-retired")
+
+		// 2. Stale read triggers background refreshAsync (403) while immediately returning cached gpt-6.3-retired.
+		clockUnix.Store(baseTime.Add(2 * time.Minute).UnixNano())
+		mode.Store(1)
+		recStale := doModelsHTTP()
+		require.Equal(t, http.StatusOK, recStale.Code, recStale.Body.String())
+		require.Contains(t, recStale.Body.String(), `"gpt-6.3-retired"`)
+		<-started403
+
+		// 3. Complete background 403 while leaving the group cache entry intact.
+		closeRel403()
+		require.Eventually(t, func() bool {
+			return og.DppsAnyAccountRejectedAfter(map[int64]uint64{seat.ID: 0})
+		}, 2*time.Second, 5*time.Millisecond)
+		peekStill, stillHasGroup := dppsPeekCacheEntryForTest(grpKey)
+		require.True(t, stillHasGroup)
+		require.Contains(t, peekStill, "gpt-6.3-retired")
+
+		// 4. Subsequent 503 hits dppsLiveManifestRetryable with intact group cache and must NOT serve gpt-6.3-retired.
+		mode.Store(2)
+		idsAfter503, _, outAfter503, errAfter503 := h.dppsObserveLiveOpenAIModelsWithMode(context.Background(), grp, false)
+		require.Error(t, errAfter503)
+		require.Equal(t, dppsLiveManifestRetryable, outAfter503)
+		require.Empty(t, idsAfter503)
+		_, stillPresent := dppsPeekCacheEntryForTest(grpKey)
+		require.False(t, stillPresent)
+
+		recHTTP503 := doModelsHTTP()
+		require.NotContains(t, recHTTP503.Body.String(), `"gpt-6.3-retired"`)
+
+		// 5. Control: fresh 200 recovery works and subsequent 503 preserves recovered group models.
+		mode.Store(3)
+		recRec := doModelsHTTP()
+		require.Equal(t, http.StatusOK, recRec.Code, recRec.Body.String())
+		require.Contains(t, recRec.Body.String(), `"gpt-6.3-replacement"`)
+		require.NotContains(t, recRec.Body.String(), `"gpt-6.3-retired"`)
+
+		clockUnix.Store(baseTime.Add(2 * time.Hour).UnixNano())
+		mode.Store(2)
+		idsWarm503, _, outWarm503, errWarm503 := h.dppsObserveLiveOpenAIModelsWithMode(context.Background(), grp, false)
+		require.Error(t, errWarm503)
+		require.Equal(t, dppsLiveManifestRetryable, outWarm503)
+		require.Equal(t, []string{"gpt-6.3-replacement"}, idsWarm503)
 	})
 
 	t.Run("non_openai_early_return_filters_g17_slugs", func(t *testing.T) {

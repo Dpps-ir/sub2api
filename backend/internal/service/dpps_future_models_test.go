@@ -350,7 +350,7 @@ func TestDppsServiceCatalogCache_Delayed304AndAsyncLiveFlag(t *testing.T) {
 	release304 := make(chan struct{})
 	err304Ch := make(chan error, 1)
 	go func() {
-		_, _, err := c.refreshLive(context.Background(), key, func(_ context.Context, ifNoneMatch string) (*dppsCatalogEntry, error) {
+		_, _, err := c.refreshLive(context.Background(), key, 0, 0, func(_ context.Context, ifNoneMatch string) (*dppsCatalogEntry, error) {
 			require.Equal(t, `"up-v1"`, ifNoneMatch)
 			close(entered304)
 			<-release304
@@ -362,7 +362,7 @@ func TestDppsServiceCatalogCache_Delayed304AndAsyncLiveFlag(t *testing.T) {
 
 	// Newer incomplete 200 overwrites cache to version 2 while delayed 304 is in flight.
 	v2Body := []byte(`{"models":[{"slug":"gpt-6.3-v2"}]}`)
-	_, liveV2, errV2 := c.refreshLive(context.Background(), key, func(context.Context, string) (*dppsCatalogEntry, error) {
+	_, liveV2, errV2 := c.refreshLive(context.Background(), key, 0, 0, func(context.Context, string) (*dppsCatalogEntry, error) {
 		return &dppsCatalogEntry{
 			resp:         &OpenAIModelsResponse{Body: v2Body, ETag: `"v2"`},
 			upstreamETag: `"up-v2"`,
@@ -393,7 +393,7 @@ func TestDppsServiceCatalogCache_Delayed304AndAsyncLiveFlag(t *testing.T) {
 	rel304b := make(chan struct{})
 	res304Ch := make(chan bool, 1)
 	go func() {
-		_, live, err := c2.refreshLive(context.Background(), key, func(context.Context, string) (*dppsCatalogEntry, error) {
+		_, live, err := c2.refreshLive(context.Background(), key, 0, 0, func(context.Context, string) (*dppsCatalogEntry, error) {
 			close(ent304b)
 			<-rel304b
 			return &dppsCatalogEntry{resp: &OpenAIModelsResponse{NotModified: true}}, nil
@@ -402,7 +402,7 @@ func TestDppsServiceCatalogCache_Delayed304AndAsyncLiveFlag(t *testing.T) {
 		res304Ch <- live
 	}()
 	<-ent304b
-	_, liveNew, errNew := c2.refreshLive(context.Background(), key, func(context.Context, string) (*dppsCatalogEntry, error) {
+	_, liveNew, errNew := c2.refreshLive(context.Background(), key, 0, 0, func(context.Context, string) (*dppsCatalogEntry, error) {
 		return &dppsCatalogEntry{resp: &OpenAIModelsResponse{Body: v2Body, ETag: `"v2"`}, upstreamETag: `"up-v2"`, complete: false}, nil
 	})
 	require.NoError(t, errNew)
@@ -423,7 +423,7 @@ func TestDppsServiceCatalogCache_Delayed304AndAsyncLiveFlag(t *testing.T) {
 		complete:     true,
 	}, time.Now())
 	go func() {
-		_, live, err := c2.refreshLive(context.Background(), key, func(context.Context, string) (*dppsCatalogEntry, error) {
+		_, live, err := c2.refreshLive(context.Background(), key, 0, 0, func(context.Context, string) (*dppsCatalogEntry, error) {
 			close(ent304Ev)
 			<-rel304Ev
 			return &dppsCatalogEntry{resp: &OpenAIModelsResponse{NotModified: true}}, nil
@@ -432,7 +432,7 @@ func TestDppsServiceCatalogCache_Delayed304AndAsyncLiveFlag(t *testing.T) {
 		res304Ev <- live
 	}()
 	<-ent304Ev
-	_, _, _ = c2.refreshLive(context.Background(), key, func(context.Context, string) (*dppsCatalogEntry, error) {
+	_, _, _ = c2.refreshLive(context.Background(), key, 0, 0, func(context.Context, string) (*dppsCatalogEntry, error) {
 		return &dppsCatalogEntry{resp: &OpenAIModelsResponse{Body: v2Body, ETag: `"v2"`}, upstreamETag: `"up-v2"`, complete: false}, nil
 	})
 	c2.mu.Lock()
@@ -448,7 +448,7 @@ func TestDppsServiceCatalogCache_Delayed304AndAsyncLiveFlag(t *testing.T) {
 	relOld200 := make(chan struct{})
 	oldLiveCh := make(chan bool, 1)
 	go func() {
-		entry, live, err := c2.refreshLive(context.Background(), key, func(context.Context, string) (*dppsCatalogEntry, error) {
+		entry, live, err := c2.refreshLive(context.Background(), key, 0, 0, func(context.Context, string) (*dppsCatalogEntry, error) {
 			close(entOld200)
 			<-relOld200
 			return &dppsCatalogEntry{resp: &OpenAIModelsResponse{Body: []byte(`{"models":[{"slug":"gpt-6.3-old"}]}`), ETag: `"old"`}, upstreamETag: `"up-old"`, complete: true}, nil
@@ -458,7 +458,7 @@ func TestDppsServiceCatalogCache_Delayed304AndAsyncLiveFlag(t *testing.T) {
 		oldLiveCh <- live
 	}()
 	<-entOld200
-	_, liveFast, errFast := c2.refreshLive(context.Background(), key, func(context.Context, string) (*dppsCatalogEntry, error) {
+	_, liveFast, errFast := c2.refreshLive(context.Background(), key, 0, 0, func(context.Context, string) (*dppsCatalogEntry, error) {
 		return &dppsCatalogEntry{resp: &OpenAIModelsResponse{Body: v2Body, ETag: `"v2"`}, upstreamETag: `"up-v2"`, complete: false}, nil
 	})
 	require.NoError(t, errFast)
@@ -471,7 +471,7 @@ func TestDppsServiceCatalogCache_Delayed304AndAsyncLiveFlag(t *testing.T) {
 
 	// refreshAsync inner fresh check must report live == false.
 	calledFetch := false
-	res := <-c.refreshAsync(key, func(context.Context, string) (*dppsCatalogEntry, error) {
+	res := <-c.refreshAsync(key, 0, 0, func(context.Context, string) (*dppsCatalogEntry, error) {
 		calledFetch = true
 		return nil, nil
 	})
@@ -492,7 +492,7 @@ func TestDppsServiceCatalogCache_Delayed304AndAsyncLiveFlag(t *testing.T) {
 	relSame := make(chan struct{})
 	sameEvLive := make(chan bool, 1)
 	go func() {
-		_, live, err := cSameEv.refreshLive(context.Background(), key, func(context.Context, string) (*dppsCatalogEntry, error) {
+		_, live, err := cSameEv.refreshLive(context.Background(), key, 0, 0, func(context.Context, string) (*dppsCatalogEntry, error) {
 			close(entSame)
 			<-relSame
 			return &dppsCatalogEntry{resp: &OpenAIModelsResponse{NotModified: true}}, nil
@@ -515,20 +515,22 @@ func TestDppsServiceCatalogCache_Delayed304AndAsyncLiveFlag(t *testing.T) {
 	seq1 := cCompact.beginFetchSeq(compKey)
 	defer cCompact.endFetchSeq(compKey)
 	seq2 := cCompact.beginFetchSeq(compKey)
-	_, wroteSeq2 := cCompact.setIfNotSuperseded(compKey, seq2, dppsCatalogEntry{
+	_, wroteSeq2, rejSeq2 := cCompact.setIfNotSuperseded(compKey, seq2, dppsCatalogEntry{
 		resp: &OpenAIModelsResponse{Body: v2Body, ETag: `"v2"`},
 	}, time.Now())
 	cCompact.endFetchSeq(compKey)
 	require.True(t, wroteSeq2)
+	require.False(t, rejSeq2)
 	for i := 0; i <= openAIModelsCacheMaxEntries*4+10; i++ {
 		cCompact.set(fmt.Sprintf("filler-%d", i), dppsCatalogEntry{
 			resp: &OpenAIModelsResponse{Body: []byte(`{"models":[]}`)},
 		}, time.Now())
 	}
-	_, wroteLateSeq1 := cCompact.setIfNotSuperseded(compKey, seq1, dppsCatalogEntry{
+	_, wroteLateSeq1, rejLateSeq1 := cCompact.setIfNotSuperseded(compKey, seq1, dppsCatalogEntry{
 		resp: &OpenAIModelsResponse{Body: []byte(`{"models":[{"slug":"gpt-6.3-v1"}]}`), ETag: `"v1"`},
 	}, time.Now())
 	require.False(t, wroteLateSeq1)
+	require.False(t, rejLateSeq1)
 	_, compState := cCompact.get(compKey, time.Now())
 	require.Equal(t, dppsCatalogCacheMiss, compState)
 
@@ -539,16 +541,18 @@ func TestDppsServiceCatalogCache_Delayed304AndAsyncLiveFlag(t *testing.T) {
 	bigBody := bytes.Repeat([]byte("a"), openAIModelsCacheBodyLimit+1)
 	bigSeq1 := cBig.beginFetchSeq(bigKey)
 	bigSeq2 := cBig.beginFetchSeq(bigKey)
-	_, wroteNew := cBig.setIfNotSuperseded(bigKey, bigSeq2, dppsCatalogEntry{
+	_, wroteNew, rejNew := cBig.setIfNotSuperseded(bigKey, bigSeq2, dppsCatalogEntry{
 		resp: &OpenAIModelsResponse{Body: v2Body, ETag: `"v2"`},
 	}, time.Now())
 	cBig.endFetchSeq(bigKey)
 	require.True(t, wroteNew)
-	_, wroteOldBig := cBig.setIfNotSuperseded(bigKey, bigSeq1, dppsCatalogEntry{
+	require.False(t, rejNew)
+	_, wroteOldBig, rejOldBig := cBig.setIfNotSuperseded(bigKey, bigSeq1, dppsCatalogEntry{
 		resp: &OpenAIModelsResponse{Body: bigBody, ETag: `"big"`},
 	}, time.Now())
 	cBig.endFetchSeq(bigKey)
 	require.False(t, wroteOldBig)
+	require.False(t, rejOldBig)
 	gotAfterBig, stateAfterBig := cBig.get(bigKey, time.Now())
 	require.Equal(t, dppsCatalogCacheFresh, stateAfterBig)
 	require.Equal(t, string(v2Body), string(gotAfterBig.resp.Body))
@@ -558,18 +562,20 @@ func TestDppsServiceCatalogCache_Delayed304AndAsyncLiveFlag(t *testing.T) {
 	bSeq1 := cBig.beginFetchSeq(bigKeyB)
 	cBig.set(bigKeyB, dppsCatalogEntry{resp: &OpenAIModelsResponse{Body: []byte(`{"models":[{"slug":"stale"}]}`)}}, time.Now())
 	bSeq2 := cBig.beginFetchSeq(bigKeyB)
-	_, wroteNewBig := cBig.setIfNotSuperseded(bigKeyB, bSeq2, dppsCatalogEntry{
+	_, wroteNewBig, rejNewBig := cBig.setIfNotSuperseded(bigKeyB, bSeq2, dppsCatalogEntry{
 		resp: &OpenAIModelsResponse{Body: bigBody, ETag: `"big2"`},
 	}, time.Now())
 	cBig.endFetchSeq(bigKeyB)
 	require.True(t, wroteNewBig)
+	require.False(t, rejNewBig)
 	_, clearedState := cBig.get(bigKeyB, time.Now())
 	require.Equal(t, dppsCatalogCacheMiss, clearedState)
-	_, wroteLateNormal := cBig.setIfNotSuperseded(bigKeyB, bSeq1, dppsCatalogEntry{
+	_, wroteLateNormal, rejLateNormal := cBig.setIfNotSuperseded(bigKeyB, bSeq1, dppsCatalogEntry{
 		resp: &OpenAIModelsResponse{Body: []byte(`{"models":[{"slug":"old"}]}`)},
 	}, time.Now())
 	cBig.endFetchSeq(bigKeyB)
 	require.False(t, wroteLateNormal)
+	require.False(t, rejLateNormal)
 	_, bFinalState := cBig.get(bigKeyB, time.Now())
 	require.Equal(t, dppsCatalogCacheMiss, bFinalState)
 
@@ -577,18 +583,62 @@ func TestDppsServiceCatalogCache_Delayed304AndAsyncLiveFlag(t *testing.T) {
 	for i := 0; i < 20; i++ {
 		okKey := fmt.Sprintf("acct-oversized-distinct-%d", i)
 		okSeq := cBig.beginFetchSeq(okKey)
-		_, okWrote := cBig.setIfNotSuperseded(okKey, okSeq, dppsCatalogEntry{
+		_, okWrote, okRej := cBig.setIfNotSuperseded(okKey, okSeq, dppsCatalogEntry{
 			resp: &OpenAIModelsResponse{Body: bigBody, ETag: fmt.Sprintf(`"big-%d"`, i)},
 		}, time.Now())
 		require.True(t, okWrote)
+		require.False(t, okRej)
 		cBig.endFetchSeq(okKey)
 	}
 	cBig.mu.Lock()
 	require.Equal(t, 1, len(cBig.entries))
 	require.Equal(t, len(cBig.entries), len(cBig.keyFetchSeq))
 	require.Equal(t, len(cBig.entries), len(cBig.keyVersion))
+	require.Equal(t, 0, len(cBig.keyRejectedSeq))
 	require.Empty(t, cBig.inFlight)
 	cBig.mu.Unlock()
+
+	// 4. Definitive rejection sets keyRejectedSeq so delayed 200 and delayed 304 return rejected==true
+	// (distinct from ordinary LRU eviction) even across compaction while in-flight, and endFetchSeq cleans up.
+	cRej := &dppsServiceCatalogCache{entries: make(map[string]dppsCatalogEntry)}
+	rejKey := "acct-def-rej"
+	v1Entry := dppsCatalogEntry{
+		resp:         &OpenAIModelsResponse{Body: []byte(`{"models":[{"slug":"gpt-6.3-v1"}]}`), ETag: `"v1"`},
+		upstreamETag: `"up-v1"`,
+		complete:     true,
+		version:      1,
+		fetchSeq:     1,
+	}
+	cRej.set(rejKey, v1Entry, time.Now())
+	old200Seq := cRej.beginFetchSeq(rejKey)
+	old304Seq := cRej.beginFetchSeq(rejKey)
+	defRejSeq := cRej.beginFetchSeq(rejKey)
+	cRej.invalidateIfNotSuperseded(rejKey, 901, 902, defRejSeq)
+	cRej.endFetchSeq(rejKey)
+	for i := 0; i <= openAIModelsCacheMaxEntries*4+10; i++ {
+		cRej.set(fmt.Sprintf("rej-filler-%d", i), dppsCatalogEntry{
+			resp: &OpenAIModelsResponse{Body: []byte(`{"models":[]}`)},
+		}, time.Now())
+	}
+	got200, wrote200, isRej200 := cRej.setIfNotSuperseded(rejKey, old200Seq, dppsCatalogEntry{
+		resp: &OpenAIModelsResponse{Body: []byte(`{"models":[{"slug":"gpt-6.3-retired"}]}`), ETag: `"old200"`},
+	}, time.Now())
+	require.Nil(t, got200)
+	require.False(t, wrote200)
+	require.True(t, isRej200)
+	cRej.endFetchSeq(rejKey)
+
+	got304, wrote304, isRej304 := cRej.renewIfVersion(rejKey, v1Entry.version, old304Seq, v1Entry, time.Now())
+	require.Nil(t, got304)
+	require.False(t, wrote304)
+	require.True(t, isRej304)
+	cRej.endFetchSeq(rejKey)
+	cRej.mu.Lock()
+	_, hasRejFence := cRej.keyRejectedSeq[rejKey]
+	require.False(t, hasRejFence)
+	require.Equal(t, defRejSeq, cRej.accountRejectSeq[901])
+	require.Equal(t, defRejSeq, cRej.accountRejectSeq[902])
+	cRej.mu.Unlock()
 }
 
 func TestDppsCanonicalJSONNumberStrings_GrammarScaleAndZeroExponent(t *testing.T) {
@@ -614,4 +664,25 @@ func TestDppsCanonicalJSONNumberStrings_GrammarScaleAndZeroExponent(t *testing.T
 	require.Contains(t, cZero, "0")
 	require.Contains(t, cZero, "0.00")
 	require.False(t, dppsNumberContainsAnySecret(json.Number("0.00"), []string{"12300", "1234.00"}))
+}
+
+func TestDppsEffectiveAuthSecrets_RetainsShortExactCredentials(t *testing.T) {
+	acc := &Account{
+		ID:       91,
+		Platform: PlatformOpenAI,
+		Type:     AccountTypeAPIKey,
+		Credentials: map[string]any{
+			"api_key":                 "sk-valid-long-key",
+			"header_override_enabled": true,
+			"header_overrides": map[string]string{
+				"x-tenant-auth": "k9x",
+			},
+		},
+	}
+	secrets := DppsEffectiveAuthSecrets(acc, acc, "", nil)
+	require.Contains(t, secrets, "k9x")
+	require.True(t, DppsIDContainsAnySecret("k9x", secrets))
+	require.True(t, DppsIDContainsAnySecret("K9X", secrets))
+	require.False(t, DppsIDContainsAnySecret("gpt-6.3-k9x", secrets))
+	require.False(t, DppsIDContainsAnySecret("gpt-6.3-astra", secrets))
 }
