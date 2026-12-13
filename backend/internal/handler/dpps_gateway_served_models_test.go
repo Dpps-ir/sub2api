@@ -3674,12 +3674,76 @@ func (r dppsSplitSchedulableGroupRepo) ListModelAvailabilityCandidates(_ context
 	return r.onlySchedulable(), nil
 }
 
+type dppsMutableSplitGroupRepo struct {
+	service.AccountRepository
+	mu       sync.Mutex
+	accounts []service.Account
+}
+
+func (r *dppsMutableSplitGroupRepo) setAccounts(accs []service.Account) {
+	r.mu.Lock()
+	r.accounts = append([]service.Account(nil), accs...)
+	r.mu.Unlock()
+}
+
+func (r *dppsMutableSplitGroupRepo) snapshot() []service.Account {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]service.Account(nil), r.accounts...)
+}
+
+func (r *dppsMutableSplitGroupRepo) onlySchedulable(platform string) []service.Account {
+	all := r.snapshot()
+	out := make([]service.Account, 0, len(all))
+	for _, a := range all {
+		if a.Status == service.StatusActive && a.Schedulable && (platform == "" || a.Platform == platform) {
+			out = append(out, a)
+		}
+	}
+	return out
+}
+
+func (r *dppsMutableSplitGroupRepo) GetByID(_ context.Context, id int64) (*service.Account, error) {
+	for _, a := range r.snapshot() {
+		if a.ID == id {
+			acc := a
+			return &acc, nil
+		}
+	}
+	return nil, service.ErrNoAvailableAccounts
+}
+
+func (r *dppsMutableSplitGroupRepo) ListByGroup(_ context.Context, _ int64) ([]service.Account, error) {
+	return r.snapshot(), nil
+}
+
+func (r *dppsMutableSplitGroupRepo) ListSchedulable(_ context.Context) ([]service.Account, error) {
+	return r.onlySchedulable(""), nil
+}
+
+func (r *dppsMutableSplitGroupRepo) ListSchedulableByGroupID(_ context.Context, _ int64) ([]service.Account, error) {
+	return r.onlySchedulable(""), nil
+}
+
+func (r *dppsMutableSplitGroupRepo) ListSchedulableByPlatform(_ context.Context, platform string) ([]service.Account, error) {
+	return r.onlySchedulable(platform), nil
+}
+
+func (r *dppsMutableSplitGroupRepo) ListSchedulableByGroupIDAndPlatform(_ context.Context, _ int64, platform string) ([]service.Account, error) {
+	return r.onlySchedulable(platform), nil
+}
+
+func (r *dppsMutableSplitGroupRepo) ListModelAvailabilityCandidates(_ context.Context, _ *int64, _ []string, _ bool) ([]service.Account, error) {
+	return r.onlySchedulable(""), nil
+}
+
 func TestDppsOpenAIModelsHTTP_PausedMemberVendorShortSecretAndSiblingCatalogSecrets(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
 	t.Run("unpinned_paused_member_secret_scrubbed_in_mapping_and_live_manifest", func(t *testing.T) {
 		disabledSec := "disabled-member-opaque-val"
 		var return503 atomic.Bool
+		var cleanManifest atomic.Bool
 		manifestSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if return503.Load() {
 				w.WriteHeader(http.StatusServiceUnavailable)
@@ -3687,6 +3751,11 @@ func TestDppsOpenAIModelsHTTP_PausedMemberVendorShortSecretAndSiblingCatalogSecr
 				return
 			}
 			w.Header().Set("Content-Type", "application/json")
+			if cleanManifest.Load() {
+				w.Header().Set("ETag", `"unpinned-clean-v2"`)
+				_, _ = w.Write([]byte(`{"models":[{"slug":"gpt-6.3-astra"}]}`))
+				return
+			}
 			w.Header().Set("ETag", `"unpinned-paused-v1"`)
 			_, _ = w.Write([]byte(`{"models":[{"slug":"gpt-6.3-astra"},{"slug":"` + disabledSec + `"}]}`))
 		}))
@@ -3724,29 +3793,31 @@ func TestDppsOpenAIModelsHTTP_PausedMemberVendorShortSecretAndSiblingCatalogSecr
 				"base_url": "https://disabled-872.example/v1",
 			},
 		}
-		repo := dppsSplitSchedulableGroupRepo{
-			codexModelsFailoverAccountRepo: codexModelsFailoverAccountRepo{
-				accounts: []service.Account{activeOAuth, disabledAcc},
-			},
-		}
+		repo := &dppsMutableSplitGroupRepo{accounts: []service.Account{activeOAuth, disabledAcc}}
 		grp := &service.Group{ID: 871, Platform: service.PlatformOpenAI}
 		dppsDeleteCacheEntryForTest(dppsLiveModelsKeyForGroup(grp))
+
+		var nowNanos atomic.Int64
+		t0 := time.Now()
+		nowNanos.Store(t0.UnixNano())
+
 		og := service.NewOpenAIGatewayService(
 			repo,
 			nil, nil, nil, nil, nil, nil, &config.Config{RunMode: config.RunModeSimple}, nil, nil, nil, nil, nil,
 			nil,
 			nil, nil, nil, nil, nil, nil, nil, nil,
 		)
+		og.DppsSetCatalogCacheNow(func() time.Time { return time.Unix(0, nowNanos.Load()) })
 		gw := service.NewGatewayService(repo, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
 		h := &GatewayHandler{gatewayService: gw, openAIGatewayService: og, maxAccountSwitches: 3}
 
+		// 1. Initial contaminated observation strips disabledSec and evicts per-account cache.
 		recList := requestModelForTest(h, grp, "", "")
 		require.Equal(t, http.StatusOK, recList.Code, recList.Body.String())
 		require.Equal(t, "false", recList.Header().Get("X-Models-Authoritative"))
 		require.NotContains(t, recList.Body.String(), disabledSec)
 		require.Contains(t, recList.Body.String(), `"gpt-6.3-astra"`)
 
-		// Stripped observation must NEVER cache disabledSec in ent.models.
 		cachedAfterStrip, okAfterStrip := dppsPeekCacheEntryForTest(dppsLiveModelsKeyForGroup(grp))
 		if okAfterStrip {
 			require.NotContains(t, cachedAfterStrip, disabledSec)
@@ -3761,80 +3832,56 @@ func TestDppsOpenAIModelsHTTP_PausedMemberVendorShortSecretAndSiblingCatalogSecr
 		recCleanRetrieve := requestModelForTest(h, grp, "gpt-6.3-astra", "")
 		require.Equal(t, http.StatusOK, recCleanRetrieve.Code, recCleanRetrieve.Body.String())
 
-		// 2. Remove disabled member, clear mapping secret, and switch upstream to HTTP 503 outage:
-		//    disabledSec must NOT resurrect from handler cache.
+		// 2. Rotate paused member key & clean mapping on the SAME og/gw/h while keeping active
+		//    account ID/token/group cache key unchanged; switch upstream to HTTP 503 outage and
+		//    test BOTH fresh (t0) and stale (t0+90s) list + retrieve reads.
 		return503.Store(true)
-		activeCleanOnly := activeOAuth
-		activeCleanOnly.Credentials = map[string]any{
+		activeClean := activeOAuth
+		activeClean.Credentials = map[string]any{
 			"access_token": "tok-active-871",
 			"model_mapping": map[string]any{
 				"gpt-6.3-astra": "gpt-6.3-astra",
 			},
 		}
-		repoOutage := dppsSplitSchedulableGroupRepo{
-			codexModelsFailoverAccountRepo: codexModelsFailoverAccountRepo{
-				accounts: []service.Account{activeCleanOnly},
-			},
+		rotatedDisabled := disabledAcc
+		rotatedDisabled.Credentials = map[string]any{
+			"api_key":  "disabled-rotated-v2",
+			"base_url": "https://disabled-872.example/v1",
 		}
-		ogOutage := service.NewOpenAIGatewayService(
-			repoOutage,
-			nil, nil, nil, nil, nil, nil, &config.Config{RunMode: config.RunModeSimple}, nil, nil, nil, nil, nil,
-			nil,
-			nil, nil, nil, nil, nil, nil, nil, nil,
-		)
-		gwOutage := service.NewGatewayService(repoOutage, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
-		hOutage := &GatewayHandler{gatewayService: gwOutage, openAIGatewayService: ogOutage, maxAccountSwitches: 3}
+		repo.setAccounts([]service.Account{activeClean, rotatedDisabled})
+		gw.InvalidateAvailableModelsCache(&grp.ID, service.PlatformOpenAI)
 
-		recOutageList := requestModelForTest(hOutage, grp, "", "")
-		require.Equal(t, http.StatusOK, recOutageList.Code, recOutageList.Body.String())
-		require.Equal(t, "false", recOutageList.Header().Get("X-Models-Authoritative"))
-		require.NotContains(t, recOutageList.Body.String(), disabledSec)
-		require.Contains(t, recOutageList.Body.String(), `"gpt-6.3-astra"`)
+		for _, ts := range []time.Time{t0, t0.Add(90 * time.Second)} {
+			nowNanos.Store(ts.UnixNano())
+			recOutageList := requestModelForTest(h, grp, "", "")
+			require.Equal(t, http.StatusOK, recOutageList.Code, recOutageList.Body.String())
+			require.Equal(t, "false", recOutageList.Header().Get("X-Models-Authoritative"))
+			require.NotContains(t, recOutageList.Body.String(), disabledSec)
+			require.Contains(t, recOutageList.Body.String(), `"gpt-6.3-astra"`)
 
-		recOutage404 := requestModelForTest(hOutage, grp, disabledSec, "")
-		require.Equal(t, http.StatusNotFound, recOutage404.Code)
-		require.Contains(t, recOutage404.Body.String(), `"code":"model_not_found"`)
-		require.NotContains(t, recOutage404.Body.String(), `"object":"model"`)
-
-		// 3. Clean live observation (no stripped secrets) still caches and serves X-Models-Authoritative: true.
-		cleanSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set("Content-Type", "application/json")
-			w.Header().Set("ETag", `"unpinned-clean-v1"`)
-			_, _ = w.Write([]byte(`{"models":[{"slug":"gpt-6.3-astra"}]}`))
-		}))
-		defer cleanSrv.Close()
-		t.Setenv("SUB2API_TEST_CHATGPT_BASE_URL", cleanSrv.URL)
-
-		cleanOAuth := activeOAuth
-		cleanOAuth.ID = 873
-		cleanOAuth.Credentials = map[string]any{
-			"access_token": "tok-clean-873",
-			"model_mapping": map[string]any{
-				"gpt-6.3-astra": "gpt-6.3-astra",
-			},
+			recOutage404 := requestModelForTest(h, grp, disabledSec, "")
+			require.Equal(t, http.StatusNotFound, recOutage404.Code)
+			require.Contains(t, recOutage404.Body.String(), `"code":"model_not_found"`)
+			require.NotContains(t, recOutage404.Body.String(), `"object":"model"`)
 		}
-		repoClean := dppsSplitSchedulableGroupRepo{
-			codexModelsFailoverAccountRepo: codexModelsFailoverAccountRepo{
-				accounts: []service.Account{cleanOAuth},
-			},
-		}
-		grpClean := &service.Group{ID: 873, Platform: service.PlatformOpenAI}
-		dppsDeleteCacheEntryForTest(dppsLiveModelsKeyForGroup(grpClean))
-		ogClean := service.NewOpenAIGatewayService(
-			repoClean,
-			nil, nil, nil, nil, nil, nil, &config.Config{RunMode: config.RunModeSimple}, nil, nil, nil, nil, nil,
-			nil,
-			nil, nil, nil, nil, nil, nil, nil, nil,
-		)
-		gwClean := service.NewGatewayService(repoClean, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
-		hClean := &GatewayHandler{gatewayService: gwClean, openAIGatewayService: ogClean, maxAccountSwitches: 3}
 
-		recCleanLive := requestModelForTest(hClean, grpClean, "", "")
+		// 3. Clean recovery on the SAME og/gw/h: succeeds live (no false definitive reject),
+		//    caches cleanly, and returns X-Models-Authoritative: true, then warm cache reads stay clean.
+		return503.Store(false)
+		cleanManifest.Store(true)
+		recCleanLive := requestModelForTest(h, grp, "", "")
 		require.Equal(t, http.StatusOK, recCleanLive.Code, recCleanLive.Body.String())
 		require.Equal(t, "true", recCleanLive.Header().Get("X-Models-Authoritative"))
-		cachedClean, okClean := dppsPeekCacheEntryForTest(dppsLiveModelsKeyForGroup(grpClean))
+		cachedClean, okClean := dppsPeekCacheEntryForTest(dppsLiveModelsKeyForGroup(grp))
 		require.True(t, okClean)
 		require.Equal(t, []string{"gpt-6.3-astra"}, cachedClean)
+
+		recWarmList := requestModelForTest(h, grp, "", "")
+		require.Equal(t, http.StatusOK, recWarmList.Code, recWarmList.Body.String())
+		require.NotContains(t, recWarmList.Body.String(), disabledSec)
+		require.Contains(t, recWarmList.Body.String(), `"gpt-6.3-astra"`)
+		recWarmRetrieve := requestModelForTest(h, grp, "gpt-6.3-astra", "")
+		require.Equal(t, http.StatusOK, recWarmRetrieve.Code, recWarmRetrieve.Body.String())
 	})
 
 	t.Run("pinned_and_unpinned_vendor_qualified_short_secret_k9x", func(t *testing.T) {
@@ -4012,5 +4059,69 @@ func TestDppsOpenAIModelsHTTP_PausedMemberVendorShortSecretAndSiblingCatalogSecr
 		recDeep := requestModelForTest(hDeep, pinGrpDeep, "", "")
 		require.Equal(t, http.StatusBadGateway, recDeep.Code, recDeep.Body.String())
 		require.NotContains(t, recDeep.Body.String(), "deep-http-tok")
+
+		// 4. Polish 2 HTTP: standalone cookie and authorization: Token ... on envelope & entry
+		//    are stripped from body and sibling model IDs on cold & warm cache hits.
+		hdrFieldAcc := newPinnedCodexAccount(881, service.StatusActive, true, false)
+		hdrFieldUp := &codexModelsPinnedHTTPUpstream{
+			bodies: map[int64]string{
+				hdrFieldAcc.ID: `{"object":"list","cookie":"sid=http-cookie-sec","authorization":"Token http-env-auth-sec","data":[{"id":"gpt-6.3-astra","set-cookie":"p=http-item-cookie","authorization":"Token http-item-auth"},{"id":"http-cookie-sec"},{"id":"http-env-auth-sec"},{"id":"http-item-cookie"},{"id":"http-item-auth"}]}`,
+			},
+		}
+		ogHdr := dppsNewCustomPinnedOpenAISvc([]service.Account{hdrFieldAcc}, hdrFieldUp)
+		hHdr := &GatewayHandler{openAIGatewayService: ogHdr, maxAccountSwitches: 3}
+		pinGrpHdr := &service.Group{
+			ID:       881,
+			Platform: service.PlatformOpenAI,
+			CodexModelsManifestConfig: service.GroupCodexModelsManifestConfig{
+				Enabled:    true,
+				AccountIDs: []int64{hdrFieldAcc.ID},
+			},
+		}
+		for pass := 0; pass < 2; pass++ {
+			rec := requestModelForTest(hHdr, pinGrpHdr, "", "")
+			require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+			require.Equal(t, "false", rec.Header().Get("X-Models-Authoritative"))
+			for _, bad := range []string{"http-cookie-sec", "http-env-auth-sec", "http-item-cookie", "http-item-auth"} {
+				require.NotContains(t, rec.Body.String(), bad)
+			}
+			require.Contains(t, rec.Body.String(), `"gpt-6.3-astra"`)
+		}
+		require.Equal(t, http.StatusNotFound, requestModelForTest(hHdr, pinGrpHdr, "http-cookie-sec", "").Code)
+		require.Equal(t, http.StatusNotFound, requestModelForTest(hHdr, pinGrpHdr, "http-item-auth", "").Code)
+
+		// 5. Polish 3 HTTP: response-derived access_token carried through projectAccountModelsBody
+		//    on BOTH cold and warm cache hits strips matching model_mapping aliases on list & retrieve.
+		aliasAcc := newPinnedCodexAccount(882, service.StatusActive, true, false)
+		aliasAcc.Credentials["model_mapping"] = map[string]any{
+			"resp-mapped-alias-sec": "gpt-6.3-astra",
+			"clean-mapped-alias":    "gpt-6.3-astra",
+		}
+		aliasUp := &codexModelsPinnedHTTPUpstream{
+			bodies: map[int64]string{
+				aliasAcc.ID: `{"object":"list","access_token":"resp-mapped-alias-sec","data":[{"id":"gpt-6.3-astra"}]}`,
+			},
+		}
+		ogAlias := dppsNewCustomPinnedOpenAISvc([]service.Account{aliasAcc}, aliasUp)
+		hAlias := &GatewayHandler{openAIGatewayService: ogAlias, maxAccountSwitches: 3}
+		pinGrpAlias := &service.Group{
+			ID:       882,
+			Platform: service.PlatformOpenAI,
+			CodexModelsManifestConfig: service.GroupCodexModelsManifestConfig{
+				Enabled:    true,
+				AccountIDs: []int64{aliasAcc.ID},
+			},
+		}
+		for pass := 0; pass < 2; pass++ {
+			rec := requestModelForTest(hAlias, pinGrpAlias, "", "")
+			require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+			require.Equal(t, "false", rec.Header().Get("X-Models-Authoritative"))
+			require.NotContains(t, rec.Body.String(), "resp-mapped-alias-sec")
+			require.Contains(t, rec.Body.String(), `"clean-mapped-alias"`)
+
+			recAlias404 := requestModelForTest(hAlias, pinGrpAlias, "resp-mapped-alias-sec", "")
+			require.Equal(t, http.StatusNotFound, recAlias404.Code)
+			require.Equal(t, http.StatusOK, requestModelForTest(hAlias, pinGrpAlias, "clean-mapped-alias", "").Code)
+		}
 	})
 }

@@ -1091,3 +1091,77 @@ func TestDppsSanitizeOpenAIModelsBody_SiblingAccessTokenStrippedAndAuthorityClea
 	_, _, errTrailingItem := dppsSanitizeOpenAIModelsBody([]byte(`{"object":"list","data":[{"id":"gpt-6.3-astra"} trailing]}`), false, nil)
 	require.Error(t, errTrailingItem)
 }
+
+func TestDppsPolish_HeaderStandaloneFieldsAndOverBudgetNumericFailClosed(t *testing.T) {
+	// Polish 2: Standalone authorization/cookie fields use header token extraction
+	// while opaque api_key fields retain whole-value semantics (no ':' / '=' splitting).
+	raw := []byte(`{` +
+		`"object":"list",` +
+		`"cookie":"sid=env-cookie-tok",` +
+		`"authorization":"Token env-auth-tok",` +
+		`"data":[` +
+		`{"id":"gpt-6.3-astra","set-cookie":"pref=item-cookie-tok","proxy-authorization":"Token item-auth-tok","api_key":"opaque:colon=eq"},` +
+		`{"id":"env-cookie-tok"},` +
+		`{"id":"env-auth-tok"},` +
+		`{"id":"item-cookie-tok"},` +
+		`{"id":"item-auth-tok"},` +
+		`{"id":"gpt-6.3-colon"}` +
+		`]}`)
+	sanitized, respSecrets, complete, err := dppsSanitizeOpenAIModelsBodyWithSecrets(raw, false, nil)
+	require.NoError(t, err)
+	require.False(t, complete)
+	for _, tok := range []string{"env-cookie-tok", "env-auth-tok", "item-cookie-tok", "item-auth-tok", "opaque:colon=eq"} {
+		require.Contains(t, respSecrets, tok)
+		require.NotContains(t, string(sanitized), tok)
+	}
+	require.NotContains(t, respSecrets, "colon")
+	require.NotContains(t, respSecrets, "eq")
+	require.Contains(t, string(sanitized), `"gpt-6.3-astra"`)
+	require.Contains(t, string(sanitized), `"gpt-6.3-colon"`)
+
+	// Same standalone header behavior via Codex manifest live & cached reads.
+	var manCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		manCalls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("ETag", `"standalone-hdr-v1"`)
+		_, _ = w.Write([]byte(`{"cookie":"sid=man-env-cookie","models":[{"slug":"gpt-6.3-astra","authorization":"Token man-item-auth"},{"slug":"man-env-cookie"},{"slug":"man-item-auth"}]}`))
+	}))
+	defer srv.Close()
+	t.Setenv("SUB2API_TEST_CHATGPT_BASE_URL", srv.URL)
+
+	svc := NewOpenAIGatewayService(
+		nil, nil, nil, nil, nil, nil, nil, &config.Config{RunMode: config.RunModeSimple},
+		nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil,
+	)
+	acc := &Account{
+		ID:          199,
+		Platform:    PlatformOpenAI,
+		Type:        AccountTypeOAuth,
+		Status:      StatusActive,
+		Schedulable: true,
+		Credentials: map[string]any{"access_token": "tok-test-199"},
+	}
+	for pass := 0; pass < 2; pass++ {
+		resp, live, comp, _, secs, ferr := svc.DppsFetchCodexModelsManifestWithSecrets(context.Background(), acc, "", "", false)
+		require.NoError(t, ferr)
+		require.Equal(t, pass == 0, live)
+		require.False(t, comp)
+		require.Contains(t, secs, "man-env-cookie")
+		require.Contains(t, secs, "man-item-auth")
+		require.NotContains(t, string(resp.Body), "man-env-cookie")
+		require.NotContains(t, string(resp.Body), "man-item-auth")
+		require.Contains(t, string(resp.Body), `"gpt-6.3-astra"`)
+	}
+	require.EqualValues(t, 1, manCalls.Load())
+
+	// Polish 4: Over-budget exponent/padded numeric value under a sensitive field fails closed.
+	_, _, errEnvNum := dppsSanitizeOpenAIModelsBody([]byte(`{"object":"list","api_key":1e5000,"data":[{"id":"gpt-6.3-astra"}]}`), false, nil)
+	require.Error(t, errEnvNum)
+	_, _, errItemNum := dppsSanitizeOpenAIModelsBody([]byte(`{"object":"list","data":[{"id":"gpt-6.3-astra","access_token":1e5000}]}`), false, nil)
+	require.Error(t, errItemNum)
+	_, _, errScaledNum := dppsSanitizeOpenAIModelsBody([]byte(`{"object":"list","data":[{"id":"gpt-6.3-astra","tenant_secret":1e300}]}`), false, nil)
+	require.Error(t, errScaledNum)
+	_, _, errSmallScaleNum := dppsSanitizeOpenAIModelsBody([]byte(`{"object":"list","data":[{"id":"gpt-6.3-astra","client_secret":1e-300}]}`), false, nil)
+	require.Error(t, errSmallScaleNum)
+}

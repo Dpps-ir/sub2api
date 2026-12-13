@@ -278,14 +278,15 @@ func dppsValidateFutureGPT6PlusRawRequest(body []byte, model string) error {
 }
 
 type dppsCatalogEntry struct {
-	resp         *OpenAIModelsResponse
-	upstreamETag string
-	complete     bool
-	expiresAt    time.Time
-	staleUntil   time.Time
-	order        uint64
-	version      uint64
-	fetchSeq     uint64
+	resp            *OpenAIModelsResponse
+	upstreamETag    string
+	complete        bool
+	responseSecrets []string
+	expiresAt       time.Time
+	staleUntil      time.Time
+	order           uint64
+	version         uint64
+	fetchSeq        uint64
 }
 
 type dppsCatalogRefreshResult struct {
@@ -346,6 +347,7 @@ func (s *OpenAIGatewayService) DppsSetCatalogCacheNow(fn func() time.Time) {
 // the exact issuing per-service catalog cache instance.
 type DppsCatalogProvenance struct {
 	cache       *dppsServiceCatalogCache
+	cacheKey    string
 	accountSeqs map[int64]uint64
 }
 
@@ -754,6 +756,51 @@ func (s *OpenAIGatewayService) DppsIsCatalogProvenanceInvalidated(provs []DppsCa
 	return s.dppsCurrentCatalogCache() != curCache
 }
 
+// DppsInvalidateCatalogProvenance evicts matching cached per-account catalog
+// entries from s's active cache without marking accounts as definitively rejected
+// by upstream (so subsequent live calls re-fetch and clean recovery succeeds).
+func (s *OpenAIGatewayService) DppsInvalidateCatalogProvenance(provs []DppsCatalogProvenance) {
+	if s == nil || len(provs) == 0 {
+		return
+	}
+	curCache := s.dppsCurrentCatalogCache()
+	if curCache == nil {
+		return
+	}
+	curCache.mu.Lock()
+	defer curCache.mu.Unlock()
+	for _, p := range provs {
+		if p.cache != curCache || p.cacheKey == "" {
+			continue
+		}
+		entry, ok := curCache.entries[p.cacheKey]
+		if !ok {
+			continue
+		}
+		var maxSeq uint64
+		for _, seq := range p.accountSeqs {
+			if seq > maxSeq {
+				maxSeq = seq
+			}
+		}
+		if maxSeq > 0 && entry.fetchSeq > maxSeq {
+			continue
+		}
+		delete(curCache.entries, p.cacheKey)
+		if curCache.inFlight[p.cacheKey] > 0 {
+			curCache.nextFetchSeq++
+			if curCache.keyFetchSeq == nil {
+				curCache.keyFetchSeq = make(map[string]uint64)
+			}
+			curCache.keyFetchSeq[p.cacheKey] = curCache.nextFetchSeq
+		} else {
+			delete(curCache.keyVersion, p.cacheKey)
+			delete(curCache.keyFetchSeq, p.cacheKey)
+			delete(curCache.keyRejectedSeq, p.cacheKey)
+		}
+	}
+}
+
 // dppsFilterValidCatalogProvenances evaluates all contributor provenances against
 // a single locked cache snapshot so shared credential owners are kept or excluded
 // atomically together.
@@ -913,15 +960,22 @@ func (s *OpenAIGatewayService) DppsFetchCodexModelsManifestWithSeq(ctx context.C
 // and also returns catalog cache provenance binding the issuing cache instance with both
 // the requested account ID and resolved credential-owner account ID.
 func (s *OpenAIGatewayService) DppsFetchCodexModelsManifestWithProvenance(ctx context.Context, account *Account, clientVersion, ifNoneMatch string, forceLive bool) (*OpenAIModelsResponse, bool, bool, DppsCatalogProvenance, error) {
+	resp, live, complete, prov, _, err := s.DppsFetchCodexModelsManifestWithSecrets(ctx, account, clientVersion, ifNoneMatch, forceLive)
+	return resp, live, complete, prov, err
+}
+
+// DppsFetchCodexModelsManifestWithSecrets behaves like DppsFetchCodexModelsManifestWithProvenance
+// and also returns sanitized secrets extracted from the upstream catalog payload (fresh or cached).
+func (s *OpenAIGatewayService) DppsFetchCodexModelsManifestWithSecrets(ctx context.Context, account *Account, clientVersion, ifNoneMatch string, forceLive bool) (*OpenAIModelsResponse, bool, bool, DppsCatalogProvenance, []string, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, false, false, DppsCatalogProvenance{}, err
+		return nil, false, false, DppsCatalogProvenance{}, nil, err
 	}
 	if account == nil {
-		return nil, false, false, DppsCatalogProvenance{}, infraerrors.New(http.StatusInternalServerError, "OPENAI_CODEX_MODELS_ACCOUNT_REQUIRED", "account is required")
+		return nil, false, false, DppsCatalogProvenance{}, nil, infraerrors.New(http.StatusInternalServerError, "OPENAI_CODEX_MODELS_ACCOUNT_REQUIRED", "account is required")
 	}
 	credAccount, err := resolveCredentialAccount(ctx, s.accountRepo, account)
 	if err != nil {
-		return nil, false, false, DppsCatalogProvenance{}, infraerrors.Newf(http.StatusInternalServerError, "OPENAI_CODEX_MODELS_CREDENTIALS_FAILED", "resolve credential account: %v", err)
+		return nil, false, false, DppsCatalogProvenance{}, nil, infraerrors.Newf(http.StatusInternalServerError, "OPENAI_CODEX_MODELS_CREDENTIALS_FAILED", "resolve credential account: %v", err)
 	}
 
 	clientVersion = strings.TrimSpace(clientVersion)
@@ -937,31 +991,31 @@ func (s *OpenAIGatewayService) DppsFetchCodexModelsManifestWithProvenance(ctx co
 	case credAccount.IsOpenAIOAuth():
 		authToken = strings.TrimSpace(credAccount.GetOpenAIAccessToken())
 		if authToken == "" && !credAccount.IsOpenAIAgentIdentity() {
-			return nil, false, false, DppsCatalogProvenance{}, infraerrors.New(http.StatusBadGateway, "OPENAI_CODEX_MODELS_TOKEN_MISSING", "account has no Codex backend access token")
+			return nil, false, false, DppsCatalogProvenance{}, nil, infraerrors.New(http.StatusBadGateway, "OPENAI_CODEX_MODELS_TOKEN_MISSING", "account has no Codex backend access token")
 		}
 	case credAccount.IsOpenAIApiKey():
 		baseURL := strings.TrimSpace(credAccount.GetOpenAIBaseURL())
 		authToken = strings.TrimSpace(credAccount.GetOpenAIApiKey())
 		if authToken == "" {
-			return nil, false, false, DppsCatalogProvenance{}, infraerrors.New(http.StatusBadGateway, "OPENAI_CODEX_MODELS_API_KEY_MISSING", "account has no API key for the Codex models upstream")
+			return nil, false, false, DppsCatalogProvenance{}, nil, infraerrors.New(http.StatusBadGateway, "OPENAI_CODEX_MODELS_API_KEY_MISSING", "account has no API key for the Codex models upstream")
 		}
 		normalizedBaseURL, validateErr := s.validateUpstreamBaseURL(baseURL)
 		if validateErr != nil {
-			return nil, false, false, DppsCatalogProvenance{}, infraerrors.Newf(http.StatusBadGateway, "OPENAI_CODEX_MODELS_API_KEY_UPSTREAM_INVALID", "invalid Codex models upstream base URL: %v", validateErr)
+			return nil, false, false, DppsCatalogProvenance{}, nil, infraerrors.Newf(http.StatusBadGateway, "OPENAI_CODEX_MODELS_API_KEY_UPSTREAM_INVALID", "invalid Codex models upstream base URL: %v", validateErr)
 		}
 		requestEndpoint = normalizedBaseURL
 		useAPIKeyUpstream = true
 		appendModelsPath = true
 	default:
-		return nil, false, false, DppsCatalogProvenance{}, infraerrors.Newf(http.StatusBadGateway, "OPENAI_CODEX_MODELS_ACCOUNT_TYPE_UNSUPPORTED", "account type %q cannot fetch the Codex models manifest", credAccount.Type)
+		return nil, false, false, DppsCatalogProvenance{}, nil, infraerrors.Newf(http.StatusBadGateway, "OPENAI_CODEX_MODELS_ACCOUNT_TYPE_UNSUPPORTED", "account type %q cannot fetch the Codex models manifest", credAccount.Type)
 	}
 
 	requestURL, err := buildCodexModelsManifestURL(requestEndpoint, appendModelsPath, clientVersion)
 	if err != nil {
 		if useAPIKeyUpstream {
-			return nil, false, false, DppsCatalogProvenance{}, infraerrors.Newf(http.StatusBadGateway, "OPENAI_CODEX_MODELS_API_KEY_UPSTREAM_INVALID", "invalid Codex models upstream base URL: %v", err)
+			return nil, false, false, DppsCatalogProvenance{}, nil, infraerrors.Newf(http.StatusBadGateway, "OPENAI_CODEX_MODELS_API_KEY_UPSTREAM_INVALID", "invalid Codex models upstream base URL: %v", err)
 		}
-		return nil, false, false, DppsCatalogProvenance{}, infraerrors.Newf(http.StatusInternalServerError, "OPENAI_CODEX_MODELS_REQUEST_FAILED", "parse codex models request URL: %v", err)
+		return nil, false, false, DppsCatalogProvenance{}, nil, infraerrors.Newf(http.StatusInternalServerError, "OPENAI_CODEX_MODELS_REQUEST_FAILED", "parse codex models request URL: %v", err)
 	}
 
 	headers := make(http.Header)
@@ -971,7 +1025,7 @@ func (s *OpenAIGatewayService) DppsFetchCodexModelsManifestWithProvenance(ctx co
 	} else {
 		authHeaders, authErr := s.buildOpenAIAuthenticationHeaders(ctx, credAccount, authToken)
 		if authErr != nil {
-			return nil, false, false, DppsCatalogProvenance{}, infraerrors.Newf(http.StatusBadGateway, "OPENAI_CODEX_MODELS_AUTH_FAILED", "build Codex models authentication: %v", authErr)
+			return nil, false, false, DppsCatalogProvenance{}, nil, infraerrors.Newf(http.StatusBadGateway, "OPENAI_CODEX_MODELS_AUTH_FAILED", "build Codex models authentication: %v", authErr)
 		}
 		for key, values := range authHeaders {
 			for _, value := range values {
@@ -1053,12 +1107,14 @@ func (s *OpenAIGatewayService) DppsFetchCodexModelsManifestWithProvenance(ctx co
 		origUpstreamETag := manifest.upstreamETag
 		rawManifestBody := manifest.Body
 		srcComplete := true
+		var entryRespSecrets []string
 		if len(manifest.upstreamSourceBody) > 0 {
 			if manifest.convertedFromOpenAIModelList {
-				srcSanitized, sc, serr := dppsSanitizeOpenAIModelsBody(manifest.upstreamSourceBody, false, effectiveSecrets)
+				srcSanitized, srcSecrets, sc, serr := dppsSanitizeOpenAIModelsBodyWithSecrets(manifest.upstreamSourceBody, false, effectiveSecrets)
 				if serr != nil {
 					return nil, invalidOpenAIModelsList(serr)
 				}
+				entryRespSecrets = dppsMergeUniqueSecretSlices(entryRespSecrets, srcSecrets)
 				srcComplete = sc && dppsIsStrictCompleteOpenAIListBody(manifest.upstreamSourceBody, false)
 				if !sc {
 					rebuilt := convertOpenAIModelListToCodexManifestForAccount(srcSanitized, credAccount)
@@ -1077,10 +1133,11 @@ func (s *OpenAIGatewayService) DppsFetchCodexModelsManifestWithProvenance(ctx co
 				srcComplete = false
 			}
 		}
-		sanitizedBody, complete, serr := dppsSanitizeOpenAIModelsBody(rawManifestBody, true, effectiveSecrets)
+		sanitizedBody, manSecrets, complete, serr := dppsSanitizeOpenAIModelsBodyWithSecrets(rawManifestBody, true, effectiveSecrets)
 		if serr != nil {
 			return nil, invalidOpenAIModelsList(serr)
 		}
+		entryRespSecrets = dppsMergeUniqueSecretSlices(entryRespSecrets, manSecrets)
 		if !srcComplete || !dppsIsStrictCompleteOpenAIListBody(rawManifestBody, true) {
 			complete = false
 		}
@@ -1090,9 +1147,10 @@ func (s *OpenAIGatewayService) DppsFetchCodexModelsManifestWithProvenance(ctx co
 			upstreamETag: origUpstreamETag,
 		}
 		return &dppsCatalogEntry{
-			resp:         cleanResp,
-			upstreamETag: origUpstreamETag,
-			complete:     complete,
+			resp:            cleanResp,
+			upstreamETag:    origUpstreamETag,
+			complete:        complete,
+			responseSecrets: entryRespSecrets,
 		}, nil
 	}
 
@@ -1110,36 +1168,37 @@ func (s *OpenAIGatewayService) DppsFetchCodexModelsManifestWithProvenance(ctx co
 		}
 		return DppsCatalogProvenance{
 			cache:       cache,
+			cacheKey:    cacheKey,
 			accountSeqs: seqs,
 		}
 	}
 	if forceLive {
 		entry, live, ferr := cache.refreshLive(ctx, cacheKey, request.accountID, request.credentialAccountID, fetch)
 		if ferr != nil {
-			return nil, false, false, DppsCatalogProvenance{}, ferr
+			return nil, false, false, DppsCatalogProvenance{}, nil, ferr
 		}
-		return openAIModelsResponseForClient(entry.resp, ifNoneMatch), live, entry.complete, mkProv(entry.fetchSeq), nil
+		return openAIModelsResponseForClient(entry.resp, ifNoneMatch), live, entry.complete, mkProv(entry.fetchSeq), append([]string(nil), entry.responseSecrets...), nil
 	}
 	cached, state := cache.get(cacheKey, cache.now())
 	if state == dppsCatalogCacheFresh && cached != nil {
-		return openAIModelsResponseForClient(cached.resp, ifNoneMatch), false, cached.complete, mkProv(cached.fetchSeq), nil
+		return openAIModelsResponseForClient(cached.resp, ifNoneMatch), false, cached.complete, mkProv(cached.fetchSeq), append([]string(nil), cached.responseSecrets...), nil
 	}
 	resultCh := cache.refreshAsync(cacheKey, request.accountID, request.credentialAccountID, fetch)
 	if state == dppsCatalogCacheStale && cached != nil {
-		return openAIModelsResponseForClient(cached.resp, ifNoneMatch), false, cached.complete, mkProv(cached.fetchSeq), nil
+		return openAIModelsResponseForClient(cached.resp, ifNoneMatch), false, cached.complete, mkProv(cached.fetchSeq), append([]string(nil), cached.responseSecrets...), nil
 	}
 	select {
 	case <-ctx.Done():
-		return nil, false, false, DppsCatalogProvenance{}, ctx.Err()
+		return nil, false, false, DppsCatalogProvenance{}, nil, ctx.Err()
 	case result := <-resultCh:
 		if result.Err != nil {
-			return nil, false, false, DppsCatalogProvenance{}, result.Err
+			return nil, false, false, DppsCatalogProvenance{}, nil, result.Err
 		}
 		res, ok := result.Val.(dppsCatalogRefreshResult)
 		if !ok || res.entry == nil || res.entry.resp == nil {
-			return nil, false, false, DppsCatalogProvenance{}, infraerrors.New(http.StatusInternalServerError, "OPENAI_CODEX_MODELS_REQUEST_FAILED", "invalid shared Codex models manifest result")
+			return nil, false, false, DppsCatalogProvenance{}, nil, infraerrors.New(http.StatusInternalServerError, "OPENAI_CODEX_MODELS_REQUEST_FAILED", "invalid shared Codex models manifest result")
 		}
-		return openAIModelsResponseForClient(res.entry.resp, ifNoneMatch), res.live, res.entry.complete, mkProv(res.entry.fetchSeq), nil
+		return openAIModelsResponseForClient(res.entry.resp, ifNoneMatch), res.live, res.entry.complete, mkProv(res.entry.fetchSeq), append([]string(nil), res.entry.responseSecrets...), nil
 	}
 }
 
@@ -1627,6 +1686,33 @@ func dppsSanitizeRawJSONPayload(raw json.RawMessage, idField string, isRootItem 
 	return json.RawMessage(rebuilt), scrubbed, nil
 }
 
+func dppsFieldUsesHeaderSecrets(lk string, inHeaderMap bool) bool {
+	return inHeaderMap ||
+		strings.Contains(lk, "header") ||
+		lk == "authorization" ||
+		lk == "proxy-authorization" ||
+		lk == "proxy_authorization" ||
+		lk == "cookie" ||
+		lk == "cookies" ||
+		lk == "set-cookie" ||
+		lk == "set_cookie" ||
+		strings.HasSuffix(lk, "_cookie") ||
+		strings.HasSuffix(lk, "-cookie") ||
+		strings.HasSuffix(lk, "_cookies") ||
+		strings.HasSuffix(lk, "-cookies")
+}
+
+func dppsMergeUniqueSecretSlices(slices ...[]string) []string {
+	seen := make(map[string]struct{})
+	var out []string
+	for _, sl := range slices {
+		for _, sec := range sl {
+			out = dppsAppendUniqueSecret(out, seen, sec)
+		}
+	}
+	return out
+}
+
 func dppsAppendSensitiveStringSecret(tv string, underSensitive, inHeaderMap bool, out []string, seen map[string]struct{}) []string {
 	if inHeaderMap {
 		return dppsExtractHeaderSecretValues(out, seen, tv)
@@ -1652,15 +1738,18 @@ func dppsAppendSensitiveStringSecret(tv string, underSensitive, inHeaderMap bool
 	return out
 }
 
-func dppsAppendSensitiveNumberSecret(rawNum string, underSensitive bool, out []string, seen map[string]struct{}) []string {
+func dppsAppendSensitiveNumberSecret(rawNum string, underSensitive bool, out []string, seen map[string]struct{}) ([]string, error) {
 	if !underSensitive {
-		return out
+		return out, nil
 	}
-	cands, _ := dppsCanonicalJSONNumberStrings(rawNum)
+	cands, ok := dppsCanonicalJSONNumberStrings(rawNum)
+	if !ok {
+		return out, errors.New("sensitive numeric value cannot be canonically normalized")
+	}
 	for _, cand := range cands {
 		out = dppsAppendUniqueSecret(out, seen, cand)
 	}
-	return out
+	return out, nil
 }
 
 func dppsCollectBodySensitiveValues(v any, underSensitive, inHeaderMap bool, out []string, seen map[string]struct{}) []string {
@@ -1673,7 +1762,7 @@ func dppsCollectBodySensitiveValues(v any, underSensitive, inHeaderMap bool, out
 			if !isMap && !isSlice && inHeaderMap && dppsIsStandardNonSecretHeader(k) {
 				continue
 			}
-			childHdr := inHeaderMap || strings.Contains(lk, "header")
+			childHdr := dppsFieldUsesHeaderSecrets(lk, inHeaderMap)
 			childSens := underSensitive || dppsIsSensitiveJSONFieldName(k)
 			out = dppsCollectBodySensitiveValues(mv, childSens, childHdr, out, seen)
 		}
@@ -1686,7 +1775,8 @@ func dppsCollectBodySensitiveValues(v any, underSensitive, inHeaderMap bool, out
 	case string:
 		return dppsAppendSensitiveStringSecret(tv, underSensitive, inHeaderMap, out, seen)
 	case json.Number:
-		return dppsAppendSensitiveNumberSecret(tv.String(), underSensitive, out, seen)
+		next, _ := dppsAppendSensitiveNumberSecret(tv.String(), underSensitive, out, seen)
+		return next
 	default:
 		return out
 	}
@@ -1715,7 +1805,7 @@ func dppsCollectJSONStreamValue(dec *json.Decoder, firstTok json.Token, depth in
 					return out, err
 				}
 				lk := strings.ToLower(strings.TrimSpace(k))
-				childHdr := inHeaderMap || strings.Contains(lk, "header")
+				childHdr := dppsFieldUsesHeaderSecrets(lk, inHeaderMap)
 				childSens := underSensitive || dppsIsSensitiveJSONFieldName(k)
 				if _, isDelim := vt.(json.Delim); !isDelim && inHeaderMap && dppsIsStandardNonSecretHeader(k) {
 					continue
@@ -1758,7 +1848,7 @@ func dppsCollectJSONStreamValue(dec *json.Decoder, firstTok json.Token, depth in
 	case string:
 		return dppsAppendSensitiveStringSecret(tv, underSensitive, inHeaderMap, out, seen), nil
 	case json.Number:
-		return dppsAppendSensitiveNumberSecret(tv.String(), underSensitive, out, seen), nil
+		return dppsAppendSensitiveNumberSecret(tv.String(), underSensitive, out, seen)
 	case bool, nil:
 		return out, nil
 	default:
@@ -1784,6 +1874,11 @@ func dppsCollectRawJSONSensitiveValues(raw json.RawMessage, underSensitive, inHe
 }
 
 func dppsSanitizeOpenAIModelsBody(rawBody []byte, fromManifest bool, secrets []string) ([]byte, bool, error) {
+	rebuilt, _, complete, err := dppsSanitizeOpenAIModelsBodyWithSecrets(rawBody, fromManifest, secrets)
+	return rebuilt, complete, err
+}
+
+func dppsSanitizeOpenAIModelsBodyWithSecrets(rawBody []byte, fromManifest bool, secrets []string) ([]byte, []string, bool, error) {
 	field, idField := "data", "id"
 	if fromManifest {
 		field, idField = "models", "slug"
@@ -1792,10 +1887,10 @@ func dppsSanitizeOpenAIModelsBody(rawBody []byte, fromManifest bool, secrets []s
 	dec.UseNumber()
 	tok, err := dec.Token()
 	if err != nil {
-		return nil, false, err
+		return nil, nil, false, err
 	}
 	if d, ok := tok.(json.Delim); !ok || d != '{' {
-		return nil, false, errors.New("expected JSON object")
+		return nil, nil, false, errors.New("expected JSON object")
 	}
 	envelope := make(map[string]json.RawMessage)
 	fieldCount := 0
@@ -1804,18 +1899,18 @@ func dppsSanitizeOpenAIModelsBody(rawBody []byte, fromManifest bool, secrets []s
 	for dec.More() {
 		kt, err := dec.Token()
 		if err != nil {
-			return nil, false, err
+			return nil, nil, false, err
 		}
 		k, ok := kt.(string)
 		if !ok {
-			return nil, false, errors.New("expected string key")
+			return nil, nil, false, errors.New("expected string key")
 		}
 		if _, dupExact := envelope[k]; dupExact {
-			return nil, false, errors.New("duplicate object key")
+			return nil, nil, false, errors.New("duplicate object key")
 		}
 		var val json.RawMessage
 		if err := dec.Decode(&val); err != nil {
-			return nil, false, err
+			return nil, nil, false, err
 		}
 		envelope[k] = val
 		if strings.EqualFold(k, field) {
@@ -1828,50 +1923,56 @@ func dppsSanitizeOpenAIModelsBody(rawBody []byte, fromManifest bool, secrets []s
 	}
 	endTok, err := dec.Token()
 	if err != nil {
-		return nil, false, err
+		return nil, nil, false, err
 	}
 	if ed, ok := endTok.(json.Delim); !ok || ed != '}' {
-		return nil, false, errors.New("expected closing brace")
+		return nil, nil, false, errors.New("expected closing brace")
 	}
 	if _, err := dec.Token(); err != io.EOF {
-		return nil, false, errors.New("unexpected trailing JSON token")
+		return nil, nil, false, errors.New("unexpected trailing JSON token")
 	}
 	trimmed := bytes.TrimSpace(rawList)
 	if !hasExactField || len(trimmed) == 0 || trimmed[0] != '[' {
-		return nil, false, fmt.Errorf("missing or invalid %s array", field)
+		return nil, nil, false, fmt.Errorf("missing or invalid %s array", field)
 	}
 	var entries []json.RawMessage
 	if err := json.Unmarshal(trimmed, &entries); err != nil {
-		return nil, false, err
+		return nil, nil, false, err
 	}
-	seenSecrets := make(map[string]struct{}, len(secrets))
-	effectiveSecrets := make([]string, 0, len(secrets))
-	for _, sec := range secrets {
-		effectiveSecrets = dppsAppendUniqueSecret(effectiveSecrets, seenSecrets, sec)
-	}
+	seenResp := make(map[string]struct{})
+	var respSecrets []string
 	for k, val := range envelope {
 		if k == field {
 			continue
 		}
 		lk := strings.ToLower(strings.TrimSpace(k))
 		var perr error
-		effectiveSecrets, perr = dppsCollectRawJSONSensitiveValues(
+		respSecrets, perr = dppsCollectRawJSONSensitiveValues(
 			val,
 			dppsIsSensitiveJSONFieldName(k),
-			strings.Contains(lk, "header"),
-			effectiveSecrets,
-			seenSecrets,
+			dppsFieldUsesHeaderSecrets(lk, false),
+			respSecrets,
+			seenResp,
 		)
 		if perr != nil {
-			return nil, false, perr
+			return nil, nil, false, perr
 		}
 	}
 	for _, rawItem := range entries {
 		var perr error
-		effectiveSecrets, perr = dppsCollectRawJSONSensitiveValues(rawItem, false, false, effectiveSecrets, seenSecrets)
+		respSecrets, perr = dppsCollectRawJSONSensitiveValues(rawItem, false, false, respSecrets, seenResp)
 		if perr != nil {
-			return nil, false, perr
+			return nil, nil, false, perr
 		}
+	}
+	sort.Strings(respSecrets)
+	seenSecrets := make(map[string]struct{}, len(secrets)+len(respSecrets))
+	effectiveSecrets := make([]string, 0, len(secrets)+len(respSecrets))
+	for _, sec := range secrets {
+		effectiveSecrets = dppsAppendUniqueSecret(effectiveSecrets, seenSecrets, sec)
+	}
+	for _, sec := range respSecrets {
+		effectiveSecrets = dppsAppendUniqueSecret(effectiveSecrets, seenSecrets, sec)
 	}
 	complete := fieldCount == 1
 	kept := make([]json.RawMessage, 0, len(entries))
@@ -1926,14 +2027,14 @@ func dppsSanitizeOpenAIModelsBody(rawBody []byte, fromManifest bool, secrets []s
 	}
 	marshaledList, err := json.Marshal(kept)
 	if err != nil {
-		return nil, false, err
+		return nil, nil, false, err
 	}
 	envelope[field] = marshaledList
 	rebuilt, err := json.Marshal(envelope)
 	if err != nil {
-		return nil, false, err
+		return nil, nil, false, err
 	}
-	return rebuilt, complete, nil
+	return rebuilt, respSecrets, complete, nil
 }
 
 func dppsItemScrubbedPublicField(rawItem json.RawMessage, secrets []string) bool {
@@ -2280,12 +2381,17 @@ func (s *OpenAIGatewayService) dppsFetchOpenAIModelsListWithSource(ctx context.C
 }
 
 func (s *OpenAIGatewayService) dppsFetchOpenAIModelsListWithProvenance(ctx context.Context, account *Account, forceLive bool) (*OpenAIModelsResponse, bool, DppsCatalogProvenance, error) {
+	resp, live, prov, _, err := s.dppsFetchOpenAIModelsListWithSecrets(ctx, account, forceLive)
+	return resp, live, prov, err
+}
+
+func (s *OpenAIGatewayService) dppsFetchOpenAIModelsListWithSecrets(ctx context.Context, account *Account, forceLive bool) (*OpenAIModelsResponse, bool, DppsCatalogProvenance, []string, error) {
 	if s == nil || account == nil {
-		return nil, false, DppsCatalogProvenance{}, infraerrors.New(http.StatusInternalServerError, "OPENAI_MODELS_ACCOUNT_REQUIRED", "OpenAI account is required")
+		return nil, false, DppsCatalogProvenance{}, nil, infraerrors.New(http.StatusInternalServerError, "OPENAI_MODELS_ACCOUNT_REQUIRED", "OpenAI account is required")
 	}
 	credentialAccount, err := resolveCredentialAccount(ctx, s.accountRepo, account)
 	if err != nil {
-		return nil, false, DppsCatalogProvenance{}, fmt.Errorf("resolve model list credentials: %w", err)
+		return nil, false, DppsCatalogProvenance{}, nil, fmt.Errorf("resolve model list credentials: %w", err)
 	}
 	credSecrets := DppsEffectiveAuthSecrets(account, credentialAccount, "", nil)
 	if credentialAccount.IsOpenAIOAuth() {
@@ -2293,24 +2399,24 @@ func (s *OpenAIGatewayService) dppsFetchOpenAIModelsListWithProvenance(ctx conte
 		if s.settingService != nil {
 			clientVersion = s.settingService.GetOpenAICodexClientVersion(ctx)
 		}
-		response, live, manifestComplete, prov, err := s.DppsFetchCodexModelsManifestWithProvenance(ctx, account, clientVersion, "", forceLive)
+		response, live, manifestComplete, prov, manSecrets, err := s.DppsFetchCodexModelsManifestWithSecrets(ctx, account, clientVersion, "", forceLive)
 		if err != nil {
-			return nil, false, DppsCatalogProvenance{}, err
+			return nil, false, DppsCatalogProvenance{}, nil, err
 		}
 		rawComplete := manifestComplete && dppsIsStrictCompleteOpenAIListBody(response.Body, true)
 		body, err := standardOpenAIModelsBody(response.Body, true)
 		if err != nil {
-			return nil, false, DppsCatalogProvenance{}, invalidOpenAIModelsList(err)
+			return nil, false, DppsCatalogProvenance{}, nil, invalidOpenAIModelsList(err)
 		}
-		sanitizedBody, bodyComplete, serr := dppsSanitizeOpenAIModelsBody(body, false, credSecrets)
+		sanitizedBody, bodySecrets, bodyComplete, serr := dppsSanitizeOpenAIModelsBodyWithSecrets(body, false, dppsMergeUniqueSecretSlices(credSecrets, manSecrets))
 		if serr != nil {
-			return nil, false, DppsCatalogProvenance{}, invalidOpenAIModelsList(serr)
+			return nil, false, DppsCatalogProvenance{}, nil, invalidOpenAIModelsList(serr)
 		}
-		return &OpenAIModelsResponse{Body: sanitizedBody, ETag: codexModelsManifestBodyETag(sanitizedBody)}, live && rawComplete && bodyComplete, prov, nil
+		return &OpenAIModelsResponse{Body: sanitizedBody, ETag: codexModelsManifestBodyETag(sanitizedBody)}, live && rawComplete && bodyComplete, prov, dppsMergeUniqueSecretSlices(manSecrets, bodySecrets), nil
 	}
 	req, err := buildOpenAIAPIKeyModelsRequest(ctx, credentialAccount, s.validateUpstreamBaseURL)
 	if err != nil {
-		return nil, false, DppsCatalogProvenance{}, infraerrors.Newf(http.StatusBadGateway, "OPENAI_MODELS_REQUEST_INVALID", "cannot build upstream model list request: %v", err)
+		return nil, false, DppsCatalogProvenance{}, nil, infraerrors.Newf(http.StatusBadGateway, "OPENAI_MODELS_REQUEST_INVALID", "cannot build upstream model list request: %v", err)
 	}
 	effectiveSecrets := DppsEffectiveAuthSecrets(account, credentialAccount, req.Header.Get("Authorization"), req.Header)
 	request := openAIModelsRequest{
@@ -2338,6 +2444,7 @@ func (s *OpenAIGatewayService) dppsFetchOpenAIModelsListWithProvenance(ctx conte
 		}
 		return DppsCatalogProvenance{
 			cache:       cache,
+			cacheKey:    cacheKey,
 			accountSeqs: seqs,
 		}
 	}
@@ -2354,7 +2461,7 @@ func (s *OpenAIGatewayService) dppsFetchOpenAIModelsListWithProvenance(ctx conte
 		}
 		origUpstreamETag := response.upstreamETag
 		rawComplete := dppsIsStrictCompleteOpenAIListBody(response.Body, false)
-		preBody, preComplete, preErr := dppsSanitizeOpenAIModelsBody(response.Body, false, effectiveSecrets)
+		preBody, preSecrets, preComplete, preErr := dppsSanitizeOpenAIModelsBodyWithSecrets(response.Body, false, effectiveSecrets)
 		if preErr != nil {
 			return nil, invalidOpenAIModelsList(preErr)
 		}
@@ -2362,7 +2469,7 @@ func (s *OpenAIGatewayService) dppsFetchOpenAIModelsListWithProvenance(ctx conte
 		if err != nil {
 			return nil, invalidOpenAIModelsList(err)
 		}
-		sanitizedBody, bodyComplete, serr := dppsSanitizeOpenAIModelsBody(body, false, effectiveSecrets)
+		sanitizedBody, bodySecrets, bodyComplete, serr := dppsSanitizeOpenAIModelsBodyWithSecrets(body, false, dppsMergeUniqueSecretSlices(effectiveSecrets, preSecrets))
 		if serr != nil {
 			return nil, invalidOpenAIModelsList(serr)
 		}
@@ -2372,47 +2479,48 @@ func (s *OpenAIGatewayService) dppsFetchOpenAIModelsListWithProvenance(ctx conte
 			upstreamETag: origUpstreamETag,
 		}
 		return &dppsCatalogEntry{
-			resp:         cleanResp,
-			upstreamETag: origUpstreamETag,
-			complete:     rawComplete && preComplete && bodyComplete,
+			resp:            cleanResp,
+			upstreamETag:    origUpstreamETag,
+			complete:        rawComplete && preComplete && bodyComplete,
+			responseSecrets: dppsMergeUniqueSecretSlices(preSecrets, bodySecrets),
 		}, nil
 	}
 	if forceLive {
 		entry, live, ferr := cache.refreshLive(ctx, cacheKey, request.accountID, request.credentialAccountID, fetch)
 		if ferr != nil {
-			return nil, false, DppsCatalogProvenance{}, ferr
+			return nil, false, DppsCatalogProvenance{}, nil, ferr
 		}
-		return openAIModelsResponseForClient(entry.resp, ""), live && entry.complete, mkProv(entry.fetchSeq), nil
+		return openAIModelsResponseForClient(entry.resp, ""), live && entry.complete, mkProv(entry.fetchSeq), append([]string(nil), entry.responseSecrets...), nil
 	}
 	cached, state := cache.get(cacheKey, cache.now())
 	if state == dppsCatalogCacheFresh && cached != nil {
 		if cached.resp == nil || cached.resp.NotModified {
-			return nil, false, DppsCatalogProvenance{}, invalidOpenAIModelsList(fmt.Errorf("upstream returned 304 without a cached catalog"))
+			return nil, false, DppsCatalogProvenance{}, nil, invalidOpenAIModelsList(fmt.Errorf("upstream returned 304 without a cached catalog"))
 		}
-		return openAIModelsResponseForClient(cached.resp, ""), false, mkProv(cached.fetchSeq), nil
+		return openAIModelsResponseForClient(cached.resp, ""), false, mkProv(cached.fetchSeq), append([]string(nil), cached.responseSecrets...), nil
 	}
 	resultCh := cache.refreshAsync(cacheKey, request.accountID, request.credentialAccountID, fetch)
 	if state == dppsCatalogCacheStale && cached != nil {
 		if cached.resp == nil || cached.resp.NotModified {
-			return nil, false, DppsCatalogProvenance{}, invalidOpenAIModelsList(fmt.Errorf("upstream returned 304 without a cached catalog"))
+			return nil, false, DppsCatalogProvenance{}, nil, invalidOpenAIModelsList(fmt.Errorf("upstream returned 304 without a cached catalog"))
 		}
-		return openAIModelsResponseForClient(cached.resp, ""), false, mkProv(cached.fetchSeq), nil
+		return openAIModelsResponseForClient(cached.resp, ""), false, mkProv(cached.fetchSeq), append([]string(nil), cached.responseSecrets...), nil
 	}
 	select {
 	case <-ctx.Done():
-		return nil, false, DppsCatalogProvenance{}, ctx.Err()
+		return nil, false, DppsCatalogProvenance{}, nil, ctx.Err()
 	case result := <-resultCh:
 		if result.Err != nil {
-			return nil, false, DppsCatalogProvenance{}, result.Err
+			return nil, false, DppsCatalogProvenance{}, nil, result.Err
 		}
 		res, ok := result.Val.(dppsCatalogRefreshResult)
 		if !ok || res.entry == nil || res.entry.resp == nil {
-			return nil, false, DppsCatalogProvenance{}, infraerrors.New(http.StatusInternalServerError, "OPENAI_CODEX_MODELS_REQUEST_FAILED", "invalid shared OpenAI models result")
+			return nil, false, DppsCatalogProvenance{}, nil, infraerrors.New(http.StatusInternalServerError, "OPENAI_CODEX_MODELS_REQUEST_FAILED", "invalid shared OpenAI models result")
 		}
 		if res.entry.resp.NotModified {
-			return nil, false, DppsCatalogProvenance{}, invalidOpenAIModelsList(fmt.Errorf("upstream returned 304 without a cached catalog"))
+			return nil, false, DppsCatalogProvenance{}, nil, invalidOpenAIModelsList(fmt.Errorf("upstream returned 304 without a cached catalog"))
 		}
-		return openAIModelsResponseForClient(res.entry.resp, ""), res.live && res.entry.complete, mkProv(res.entry.fetchSeq), nil
+		return openAIModelsResponseForClient(res.entry.resp, ""), res.live && res.entry.complete, mkProv(res.entry.fetchSeq), append([]string(nil), res.entry.responseSecrets...), nil
 	}
 }
 
@@ -2436,8 +2544,9 @@ func (s *OpenAIGatewayService) dppsFetchPinnedOpenAIModelsListWithMode(ctx conte
 	var nonAuthoritative atomic.Bool
 	var contribMu sync.Mutex
 	contribProvs := make(map[*OpenAIModelsResponse]DppsCatalogProvenance)
+	contribRespSecrets := make(map[*OpenAIModelsResponse][]string)
 	fetch := func(fetchCtx context.Context, account *Account) (*OpenAIModelsResponse, error) {
-		response, live, prov, err := s.dppsFetchOpenAIModelsListWithProvenance(fetchCtx, account, forceLive)
+		response, live, prov, respSecrets, err := s.dppsFetchOpenAIModelsListWithSecrets(fetchCtx, account, forceLive)
 		if err != nil {
 			nonAuthoritative.Store(true)
 			return nil, err
@@ -2456,7 +2565,7 @@ func (s *OpenAIGatewayService) dppsFetchPinnedOpenAIModelsListWithMode(ctx conte
 			nonAuthoritative.Store(true)
 			return nil, cerr
 		}
-		credSecrets := DppsEffectiveAuthSecrets(account, credAcc, "", nil)
+		credSecrets := dppsMergeUniqueSecretSlices(DppsEffectiveAuthSecrets(account, credAcc, "", nil), respSecrets)
 		if filtered, stripped := dppsFilterSecretModelIDs(projected, credSecrets); stripped {
 			nonAuthoritative.Store(true)
 			projected = filtered
@@ -2470,6 +2579,7 @@ func (s *OpenAIGatewayService) dppsFetchPinnedOpenAIModelsListWithMode(ctx conte
 		}
 		contribMu.Lock()
 		contribProvs[response] = prov
+		contribRespSecrets[response] = respSecrets
 		contribMu.Unlock()
 		return response, nil
 	}
@@ -2478,6 +2588,7 @@ func (s *OpenAIGatewayService) dppsFetchPinnedOpenAIModelsListWithMode(ctx conte
 		nonAuthoritative.Store(true)
 		contribMu.Lock()
 		contribProvs = make(map[*OpenAIModelsResponse]DppsCatalogProvenance)
+		contribRespSecrets = make(map[*OpenAIModelsResponse][]string)
 		contribMu.Unlock()
 		results, err = s.fetchScheduledOpenAIModels(ctx, group, maxAccountSwitches, fetch)
 	}
@@ -2489,9 +2600,11 @@ func (s *OpenAIGatewayService) dppsFetchPinnedOpenAIModelsListWithMode(ctx conte
 	}
 	contribMu.Lock()
 	resultProvs := make([]DppsCatalogProvenance, len(results))
+	var allRespSecrets []string
 	for i, result := range results {
 		if result.account != nil && result.response != nil {
 			resultProvs[i] = contribProvs[result.response]
+			allRespSecrets = append(allRespSecrets, contribRespSecrets[result.response]...)
 		}
 	}
 	contribMu.Unlock()
@@ -2583,6 +2696,9 @@ func (s *OpenAIGatewayService) dppsFetchPinnedOpenAIModelsListWithMode(ctx conte
 		if err := appendAccSecrets(result.account); err != nil {
 			return nil, nil, false, err
 		}
+	}
+	for _, sec := range allRespSecrets {
+		allGroupSecrets = dppsAppendUniqueSecret(allGroupSecrets, seenSecret, sec)
 	}
 	if filtered, stripped := dppsFilterSecretModelIDs(body, allGroupSecrets); stripped {
 		nonAuthoritative.Store(true)
