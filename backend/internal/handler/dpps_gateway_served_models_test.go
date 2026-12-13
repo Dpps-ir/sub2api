@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"weak"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
@@ -30,11 +31,21 @@ func dppsDeleteCacheEntryForTest(key dppsLiveModelsCacheKey) {
 }
 
 func dppsSetCacheEntryForTest(key dppsLiveModelsCacheKey, models []string) {
+	dppsSetCacheEntryForSvcForTest(key, nil, 0, models)
+}
+
+func dppsSetCacheEntryForSvcForTest(key dppsLiveModelsCacheKey, svc *service.OpenAIGatewayService, accountID int64, models []string) {
 	dppsLiveOpenAIModelsCache.Lock()
-	dppsLiveOpenAIModelsCache.entries[key] = &dppsLiveModelsCacheEntry{
+	ent := &dppsLiveModelsCacheEntry{
 		models:      append([]string(nil), models...),
 		lastTouched: dppsLiveModelsNow(),
 	}
+	if svc != nil && accountID > 0 {
+		ent.svc = weak.Make(svc)
+		ent.cacheID = svc.DppsCatalogCacheID()
+		ent.accountFetchSeqs = map[int64]uint64{accountID: 1}
+	}
+	dppsLiveOpenAIModelsCache.entries[key] = ent
 	dppsLiveOpenAIModelsCache.Unlock()
 }
 
@@ -359,20 +370,18 @@ func TestDppsServedModelIDs_UnpinnedOAuthLiveManifest(t *testing.T) {
 			dppsDeleteCacheEntryForTest(cacheKey)
 		})
 
+		var clockUnix atomic.Int64
+		baseTime := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+		clockUnix.Store(baseTime.UnixNano())
+		oh.gatewayService.DppsSetCatalogCacheNow(func() time.Time { return time.Unix(0, clockUnix.Load()) })
+
 		first := h.dppsMergeLiveOpenAIModels(context.Background(), key, service.PlatformOpenAI, []string{"gpt-6.1-sol"})
 		require.Contains(t, first, "gpt-6.3-astra")
 		require.Contains(t, first, "gpt-6.4-cached")
 
+		clockUnix.Store(baseTime.Add(10 * time.Minute).UnixNano())
 		fail.Store(true)
-		// Use a fresh OpenAIGatewayService instance so OpenAIGatewayService's per-instance TTL cache
-		// is cold and hits the 503 server while dppsLiveOpenAIModelsCache still holds the group's last list.
-		ohOutage := newPinnedCodexTestHandler([]service.Account{seat}, nil, 3)
-		hOutage := &GatewayHandler{
-			gatewayService:       h.gatewayService,
-			openAIGatewayService: ohOutage.gatewayService,
-			maxAccountSwitches:   3,
-		}
-		duringOutage := hOutage.dppsMergeLiveOpenAIModels(context.Background(), key, service.PlatformOpenAI, []string{"gpt-6.1-sol"})
+		duringOutage := h.dppsMergeLiveOpenAIModels(context.Background(), key, service.PlatformOpenAI, []string{"gpt-6.1-sol"})
 		require.Contains(t, duringOutage, "gpt-6.3-astra")
 		require.Contains(t, duringOutage, "gpt-6.4-cached")
 
@@ -383,12 +392,24 @@ func TestDppsServedModelIDs_UnpinnedOAuthLiveManifest(t *testing.T) {
 			ModelAllowlist: service.GroupModelAllowlist{Enabled: true, Models: []string{"gpt-6.1-sol"}},
 		}
 		changedKey := &service.APIKey{GroupID: &changedGroup.ID, Group: changedGroup}
-		changedConfigRes := hOutage.dppsMergeLiveOpenAIModels(context.Background(), changedKey, service.PlatformOpenAI, []string{"gpt-6.1-sol"})
+		changedConfigRes := h.dppsMergeLiveOpenAIModels(context.Background(), changedKey, service.PlatformOpenAI, []string{"gpt-6.1-sol"})
 		require.Equal(t, []string{"gpt-6.1-sol"}, changedConfigRes)
 
-		ids, err := hOutage.DppsServedModelIDs(context.Background(), group)
+		ids, err := h.DppsServedModelIDs(context.Background(), group)
 		require.Error(t, err)
 		require.Nil(t, ids)
+
+		// Replacing OpenAIGatewayService discards cross-service process-wide group cache on retryable outage.
+		ohOutage := newPinnedCodexTestHandler([]service.Account{seat}, nil, 3)
+		hOutage := &GatewayHandler{
+			gatewayService:       h.gatewayService,
+			openAIGatewayService: ohOutage.gatewayService,
+			maxAccountSwitches:   3,
+		}
+		replaced := hOutage.dppsMergeLiveOpenAIModels(context.Background(), key, service.PlatformOpenAI, []string{"gpt-6.1-sol"})
+		require.Equal(t, []string{"gpt-6.1-sol"}, replaced)
+		_, stillCached := dppsPeekCacheEntryForTest(cacheKey)
+		require.False(t, stillCached)
 	})
 
 	t.Run("non-exhaustion selector error fails closed after non-oauth seat, empty manifest clears cache, and invalid slug rejected", func(t *testing.T) {
@@ -526,7 +547,7 @@ func TestDppsServedModelIDs_UnpinnedOAuthLiveManifest(t *testing.T) {
 		})
 
 		fail257.Store(true)
-		dppsSetCacheEntryForTest(budgetCacheKey, []string{"gpt-6.4-kept"})
+		dppsSetCacheEntryForSvcForTest(budgetCacheKey, budgetOG, 9000, []string{"gpt-6.4-kept"})
 		_, budgetErr := hBudget.DppsServedModelIDs(context.Background(), budgetGroup)
 		require.Error(t, budgetErr)
 		_ = hBudget.dppsMergeLiveOpenAIModels(context.Background(), budgetKey, service.PlatformOpenAI, []string{"gpt-6.1-sol"})
@@ -800,19 +821,22 @@ func TestDppsServedModelIDs_UnpinnedOAuthLiveManifest(t *testing.T) {
 		t.Cleanup(func() {
 			dppsDeleteCacheEntryForTest(cacheKey)
 		})
-		newHTTPHandler := func() *GatewayHandler {
-			return &GatewayHandler{
-				gatewayService:       gwSvc,
-				openAIGatewayService: newPinnedCodexTestHandler([]service.Account{seat}, nil, 3).gatewayService,
-				maxAccountSwitches:   3,
-			}
+		var clockUnix atomic.Int64
+		baseTime := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+		clockUnix.Store(baseTime.UnixNano())
+		sharedOG := newPinnedCodexTestHandler([]service.Account{seat}, nil, 3).gatewayService
+		sharedOG.DppsSetCatalogCacheNow(func() time.Time { return time.Unix(0, clockUnix.Load()) })
+		sharedH := &GatewayHandler{
+			gatewayService:       gwSvc,
+			openAIGatewayService: sharedOG,
+			maxAccountSwitches:   3,
 		}
 		callHTTP := func() (int, string, []string) {
 			rec := httptest.NewRecorder()
 			c, _ := gin.CreateTestContext(rec)
 			c.Request = httptest.NewRequest(http.MethodGet, "/v1/models", nil)
 			c.Set(string(middleware2.ContextKeyAPIKey), &service.APIKey{GroupID: &group.ID, Group: group})
-			newHTTPHandler().Models(c)
+			sharedH.Models(c)
 			var resp gatewayModelsResponseForTest
 			_ = json.Unmarshal(rec.Body.Bytes(), &resp)
 			return rec.Code, rec.Header().Get("X-Models-Authoritative"), modelIDsForTest(resp.Data)
@@ -833,6 +857,7 @@ func TestDppsServedModelIDs_UnpinnedOAuthLiveManifest(t *testing.T) {
 		require.Contains(t, ids, "gpt-6.4-live-test")
 
 		// Warm-cache 503 serves cached slug but still marks X-Models-Authoritative: false.
+		clockUnix.Store(baseTime.Add(10 * time.Minute).UnixNano())
 		mode.Store(1)
 		code, hdr, ids = callHTTP()
 		require.Equal(t, http.StatusOK, code)
@@ -840,6 +865,7 @@ func TestDppsServedModelIDs_UnpinnedOAuthLiveManifest(t *testing.T) {
 		require.Contains(t, ids, "gpt-6.4-live-test")
 
 		// Definitive 400 marks X-Models-Authoritative: false and retires entry cleanly.
+		clockUnix.Store(baseTime.Add(20 * time.Minute).UnixNano())
 		mode.Store(2)
 		code, hdr, ids = callHTTP()
 		require.Equal(t, http.StatusOK, code)
@@ -1675,6 +1701,106 @@ func TestDppsPinnedOpenAIModelsHTTP_OverlappingRejectionBlocksRetiredBody(t *tes
 		require.Equal(t, "false", rec1b.Header().Get("X-Models-Authoritative"))
 		require.NotContains(t, rec1b.Body.String(), "gpt-6.3-retired")
 	})
+
+	for _, tc := range []struct {
+		name     string
+		idBase   int64
+		bSucceed bool
+	}{
+		{name: "multi_account_a_rejected_while_b_delayed_200_omits_retired_a", idBase: 723, bSucceed: true},
+		{name: "multi_account_a_rejected_while_b_delayed_503_returns_503", idBase: 725, bSucceed: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			seatA := newPinnedCodexAccount(tc.idBase, service.StatusActive, true, false)
+			seatB := newPinnedCodexAccount(tc.idBase+1, service.StatusActive, true, false)
+			grp := &service.Group{
+				ID:       tc.idBase,
+				Platform: service.PlatformOpenAI,
+				CodexModelsManifestConfig: service.GroupCodexModelsManifestConfig{
+					Enabled:    true,
+					AccountIDs: []int64{seatA.ID, seatB.ID},
+				},
+			}
+			aDone := make(chan struct{})
+			startedB := make(chan struct{})
+			releaseB := make(chan struct{})
+			var relBOnce sync.Once
+			closeB := func() { relBOnce.Do(func() { close(releaseB) }) }
+			defer closeB()
+
+			var callsA, callsB atomic.Int32
+			wantAuthB := "sk-pinned-" + fmt.Sprintf("%d", seatB.ID)
+			up := &dppsScriptedUpstream{fn: func(req *http.Request) (*http.Response, error) {
+				if strings.Contains(req.Header.Get("Authorization"), wantAuthB) {
+					n := callsB.Add(1)
+					if n == 1 {
+						close(startedB)
+						<-releaseB
+					}
+					if tc.bSucceed {
+						return &http.Response{
+							StatusCode: http.StatusOK,
+							Header:     http.Header{"Content-Type": []string{"application/json"}},
+							Body:       io.NopCloser(strings.NewReader(`{"object":"list","data":[{"id":"gpt-6.3-live-b","owned_by":"openai"}]}`)),
+						}, nil
+					}
+					return &http.Response{
+						StatusCode: http.StatusServiceUnavailable,
+						Header:     http.Header{"Content-Type": []string{"application/json"}},
+						Body:       io.NopCloser(strings.NewReader(`{"error":{"message":"unavailable"}}`)),
+					}, nil
+				}
+				if callsA.Add(1) == 1 {
+					close(aDone)
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     http.Header{"Content-Type": []string{"application/json"}},
+						Body:       io.NopCloser(strings.NewReader(`{"object":"list","data":[{"id":"gpt-6.3-retired-a","owned_by":"openai"}]}`)),
+					}, nil
+				}
+				return &http.Response{
+					StatusCode: http.StatusForbidden,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`{"error":{"message":"forbidden"}}`)),
+				}, nil
+			}}
+			svc := dppsNewCustomPinnedOpenAISvc([]service.Account{seatA, seatB}, up)
+			h := &GatewayHandler{openAIGatewayService: svc, maxAccountSwitches: 3}
+
+			rec := httptest.NewRecorder()
+			doneHTTP := make(chan struct{})
+			go func() {
+				defer close(doneHTTP)
+				c, _ := gin.CreateTestContext(rec)
+				c.Request = httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+				c.Set(string(middleware2.ContextKeyAPIKey), &service.APIKey{GroupID: &grp.ID, Group: grp})
+				h.Models(c)
+			}()
+			<-aDone
+			<-startedB
+			time.Sleep(20 * time.Millisecond)
+
+			liveResp, _, liveAuth, liveErr := svc.DppsFetchPinnedOpenAIModelsListLive(context.Background(), grp, 3)
+			if tc.bSucceed {
+				require.NoError(t, liveErr)
+				require.False(t, liveAuth)
+				require.NotContains(t, string(liveResp.Body), "gpt-6.3-retired-a")
+			} else {
+				require.Error(t, liveErr)
+			}
+
+			closeB()
+			<-doneHTTP
+			require.Equal(t, "false", rec.Header().Get("X-Models-Authoritative"))
+			require.NotContains(t, rec.Body.String(), "gpt-6.3-retired-a")
+			if tc.bSucceed {
+				require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+				require.Contains(t, rec.Body.String(), `"gpt-6.3-live-b"`)
+			} else {
+				require.Equal(t, http.StatusServiceUnavailable, rec.Code, rec.Body.String())
+			}
+		})
+	}
 }
 
 type dppsStaticGroupRepo struct {
@@ -2557,6 +2683,136 @@ func TestDppsPinnedOpenAIModelsHTTP_AmbiguousCaseFoldedKeysAndNilService(t *test
 		require.Error(t, errWarm503)
 		require.Equal(t, dppsLiveManifestRetryable, outWarm503)
 		require.Equal(t, []string{"gpt-6.3-replacement"}, idsWarm503)
+	})
+
+	t.Run("service_replacement_and_rejection_pruning_discard_group_cache_on_503", func(t *testing.T) {
+		mkSeat := func(id int64, tok string) service.Account {
+			s := newPinnedCodexAccount(id, service.StatusActive, true, false)
+			s.Type = service.AccountTypeOAuth
+			s.Credentials = map[string]any{"access_token": tok, "chatgpt_account_id": fmt.Sprintf("acct-%d", id)}
+			return s
+		}
+		seat1 := mkSeat(758, "tok-r28-s1")
+		seat2 := mkSeat(759, "tok-r28-s2")
+		seat3 := mkSeat(760, "tok-r28-s3")
+		grp := &service.Group{ID: 758, Platform: service.PlatformOpenAI}
+		grpKey := dppsLiveModelsKeyForGroup(grp)
+		t.Cleanup(func() { dppsDeleteCacheEntryForTest(grpKey) })
+
+		var mode atomic.Int32 // 0=retired, 1=403, 2=503, 3=postprune
+		started403 := make(chan struct{})
+		release403 := make(chan struct{})
+		var startOnce, relOnce sync.Once
+		closeRel := func() { relOnce.Do(func() { close(release403) }) }
+		defer closeRel()
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch mode.Load() {
+			case 1:
+				startOnce.Do(func() { close(started403) })
+				<-release403
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = w.Write([]byte(`{"error":{"message":"forbidden"}}`))
+			case 2:
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = w.Write([]byte(`{"error":{"message":"retry"}}`))
+			case 3:
+				_, _ = w.Write([]byte(`{"models":[{"slug":"gpt-6.3-postprune"}]}`))
+			default:
+				_, _ = w.Write([]byte(`{"models":[{"slug":"gpt-6.3-retired"}]}`))
+			}
+		}))
+		defer srv.Close()
+		t.Setenv("SUB2API_TEST_CHATGPT_BASE_URL", srv.URL)
+
+		var clockUnix atomic.Int64
+		baseTime := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+		newSvc := func() (*service.OpenAIGatewayService, *GatewayHandler) {
+			repo := codexModelsFailoverAccountRepo{accounts: []service.Account{seat1}}
+			og := service.NewOpenAIGatewayService(
+				repo, nil, nil, nil, nil, nil, nil, &config.Config{RunMode: config.RunModeSimple},
+				nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil,
+			)
+			og.DppsSetCatalogCacheNow(func() time.Time { return time.Unix(0, clockUnix.Load()) })
+			return og, &GatewayHandler{
+				gatewayService:       service.NewGatewayService(repo, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil),
+				openAIGatewayService: og,
+				maxAccountSwitches:   3,
+			}
+		}
+		getHTTP := func(h *GatewayHandler) *httptest.ResponseRecorder {
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			c.Request = httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+			c.Set(string(middleware2.ContextKeyAPIKey), &service.APIKey{GroupID: &grp.ID, Group: grp})
+			h.Models(c)
+			return rec
+		}
+
+		// 1. Warm group cache on og1, trigger background 403 keeping group cache intact, then replace service (og2) on 503.
+		clockUnix.Store(baseTime.UnixNano())
+		og1, h1 := newSvc()
+		rec1 := getHTTP(h1)
+		require.Equal(t, http.StatusOK, rec1.Code)
+		require.Contains(t, rec1.Body.String(), `"gpt-6.3-retired"`)
+
+		clockUnix.Store(baseTime.Add(2 * time.Minute).UnixNano())
+		mode.Store(1)
+		_ = getHTTP(h1)
+		<-started403
+		closeRel()
+		require.Eventually(t, func() bool {
+			return og1.DppsAnyAccountRejectedAfter(map[int64]uint64{seat1.ID: 0})
+		}, 2*time.Second, 5*time.Millisecond)
+		_, intact1 := dppsPeekCacheEntryForTest(grpKey)
+		require.True(t, intact1)
+
+		_, h2 := newSvc()
+		mode.Store(2)
+		recReplaced := getHTTP(h2)
+		require.NotContains(t, recReplaced.Body.String(), `"gpt-6.3-retired"`)
+		_, afterRepl := dppsPeekCacheEntryForTest(grpKey)
+		require.False(t, afterRepl)
+
+		// 2. Re-warm on a single service with cap=2, prune seat1 rejection via seat2+seat3 403s while group cache stays intact, then hit 503.
+		mode.Store(0)
+		og3, h3 := newSvc()
+		og3.DppsSetCatalogCacheAccountRejectLimit(2)
+		clockUnix.Store(baseTime.Add(10 * time.Minute).UnixNano())
+		require.Contains(t, getHTTP(h3).Body.String(), `"gpt-6.3-retired"`)
+
+		clockUnix.Store(baseTime.Add(12 * time.Minute).UnixNano())
+		mode.Store(1)
+		_ = getHTTP(h3)
+		require.Eventually(t, func() bool {
+			return og3.DppsAnyAccountRejectedAfter(map[int64]uint64{seat1.ID: 0})
+		}, 2*time.Second, 5*time.Millisecond)
+		for _, extra := range []*service.Account{&seat2, &seat3} {
+			_, _, _, _, err403 := og3.DppsFetchCodexModelsManifestWithSeq(context.Background(), extra, "", "", true)
+			require.Error(t, err403)
+		}
+		_, stillIntact := dppsPeekCacheEntryForTest(grpKey)
+		require.True(t, stillIntact)
+
+		mode.Store(2)
+		idsPruned, _, outPruned, errPruned := h3.dppsObserveLiveOpenAIModelsWithMode(context.Background(), grp, false)
+		require.Error(t, errPruned)
+		require.Equal(t, dppsLiveManifestRetryable, outPruned)
+		require.Empty(t, idsPruned)
+		_, afterPrune503 := dppsPeekCacheEntryForTest(grpKey)
+		require.False(t, afterPrune503)
+		require.NotContains(t, getHTTP(h3).Body.String(), `"gpt-6.3-retired"`)
+
+		// 3. Control: post-prune 200 write survives a later 503.
+		mode.Store(3)
+		require.Contains(t, getHTTP(h3).Body.String(), `"gpt-6.3-postprune"`)
+		clockUnix.Store(baseTime.Add(2 * time.Hour).UnixNano())
+		mode.Store(2)
+		idsPost, _, outPost, errPost := h3.dppsObserveLiveOpenAIModelsWithMode(context.Background(), grp, false)
+		require.Error(t, errPost)
+		require.Equal(t, dppsLiveManifestRetryable, outPost)
+		require.Equal(t, []string{"gpt-6.3-postprune"}, idsPost)
 	})
 
 	t.Run("non_openai_early_return_filters_g17_slugs", func(t *testing.T) {

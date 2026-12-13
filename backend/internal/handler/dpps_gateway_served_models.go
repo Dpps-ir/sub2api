@@ -392,6 +392,7 @@ type dppsLiveModelsCacheEntry struct {
 	models             []string
 	accountFetchSeqs   map[int64]uint64
 	svc                weak.Pointer[service.OpenAIGatewayService]
+	cacheID            uint64
 	lastAppliedGen     uint64
 	lastAppliedOutcome dppsLiveManifestOutcome
 	inFlight           int
@@ -399,13 +400,20 @@ type dppsLiveModelsCacheEntry struct {
 }
 
 func dppsLiveCacheEntryRejected(ent *dppsLiveModelsCacheEntry, svc *service.OpenAIGatewayService) bool {
-	if ent == nil || svc == nil || len(ent.accountFetchSeqs) == 0 {
+	if ent == nil || len(ent.models) == 0 {
 		return false
 	}
-	if entSvc := ent.svc.Value(); entSvc != nil && entSvc != svc {
-		return false
+	if svc == nil || len(ent.accountFetchSeqs) == 0 {
+		return true
 	}
-	return svc.DppsAnyAccountRejectedAfter(ent.accountFetchSeqs)
+	entSvc := ent.svc.Value()
+	if entSvc == nil || entSvc != svc {
+		return true
+	}
+	if ent.cacheID == 0 || svc.DppsCatalogCacheID() != ent.cacheID {
+		return true
+	}
+	return entSvc.DppsAnyAccountRejectedAfter(ent.accountFetchSeqs)
 }
 
 var dppsLiveOpenAIModelsCache = struct {
@@ -567,6 +575,8 @@ func (h *GatewayHandler) dppsObserveLiveOpenAIModelsWithMode(ctx context.Context
 				}
 				ent.models = nil
 				ent.accountFetchSeqs = nil
+				ent.svc = weak.Pointer[service.OpenAIGatewayService]{}
+				ent.cacheID = 0
 			}
 			dppsPruneLiveModelsCacheLocked(now, dppsLiveModelsCacheMaxEntries)
 			dppsLiveOpenAIModelsCache.Unlock()
@@ -577,6 +587,8 @@ func (h *GatewayHandler) dppsObserveLiveOpenAIModelsWithMode(ctx context.Context
 			if ent.lastAppliedOutcome == dppsLiveManifestDefinitive || dppsLiveCacheEntryRejected(ent, h.openAIGatewayService) {
 				ent.models = nil
 				ent.accountFetchSeqs = nil
+				ent.svc = weak.Pointer[service.OpenAIGatewayService]{}
+				ent.cacheID = 0
 				dppsPruneLiveModelsCacheLocked(now, dppsLiveModelsCacheMaxEntries)
 				dppsLiveOpenAIModelsCache.Unlock()
 				released = true
@@ -593,6 +605,8 @@ func (h *GatewayHandler) dppsObserveLiveOpenAIModelsWithMode(ctx context.Context
 		if !attempted || len(liveIDs) == 0 {
 			ent.models = nil
 			ent.accountFetchSeqs = nil
+			ent.svc = weak.Pointer[service.OpenAIGatewayService]{}
+			ent.cacheID = 0
 			dppsPruneLiveModelsCacheLocked(now, dppsLiveModelsCacheMaxEntries)
 			dppsLiveOpenAIModelsCache.Unlock()
 			released = true
@@ -601,6 +615,7 @@ func (h *GatewayHandler) dppsObserveLiveOpenAIModelsWithMode(ctx context.Context
 		ent.models = append([]string(nil), liveIDs...)
 		ent.accountFetchSeqs = maps.Clone(accountFetchSeqs)
 		ent.svc = weak.Make(h.openAIGatewayService)
+		ent.cacheID = h.openAIGatewayService.DppsCatalogCacheID()
 		dppsPruneLiveModelsCacheLocked(now, dppsLiveModelsCacheMaxEntries)
 		dppsLiveOpenAIModelsCache.Unlock()
 		released = true
@@ -618,6 +633,8 @@ func (h *GatewayHandler) dppsObserveLiveOpenAIModelsWithMode(ctx context.Context
 				if dppsLiveCacheEntryRejected(ent, h.openAIGatewayService) {
 					ent.models = nil
 					ent.accountFetchSeqs = nil
+					ent.svc = weak.Pointer[service.OpenAIGatewayService]{}
+					ent.cacheID = 0
 					ent.lastAppliedOutcome = dppsLiveManifestDefinitive
 				}
 				dppsPruneLiveModelsCacheLocked(now, dppsLiveModelsCacheMaxEntries)
@@ -629,6 +646,8 @@ func (h *GatewayHandler) dppsObserveLiveOpenAIModelsWithMode(ctx context.Context
 				if ent.lastAppliedOutcome == dppsLiveManifestDefinitive || dppsLiveCacheEntryRejected(ent, h.openAIGatewayService) {
 					ent.models = nil
 					ent.accountFetchSeqs = nil
+					ent.svc = weak.Pointer[service.OpenAIGatewayService]{}
+					ent.cacheID = 0
 					dppsPruneLiveModelsCacheLocked(now, dppsLiveModelsCacheMaxEntries)
 					dppsLiveOpenAIModelsCache.Unlock()
 					released = true
@@ -669,6 +688,8 @@ func (h *GatewayHandler) dppsObserveLiveOpenAIModelsWithMode(ctx context.Context
 			ent.lastAppliedOutcome = dppsLiveManifestDefinitive
 			ent.models = nil
 			ent.accountFetchSeqs = nil
+			ent.svc = weak.Pointer[service.OpenAIGatewayService]{}
+			ent.cacheID = 0
 		}
 		dppsPruneLiveModelsCacheLocked(now, dppsLiveModelsCacheMaxEntries)
 		dppsLiveOpenAIModelsCache.Unlock()
@@ -682,6 +703,8 @@ func (h *GatewayHandler) dppsObserveLiveOpenAIModelsWithMode(ctx context.Context
 			if dppsLiveCacheEntryRejected(ent, h.openAIGatewayService) {
 				ent.models = nil
 				ent.accountFetchSeqs = nil
+				ent.svc = weak.Pointer[service.OpenAIGatewayService]{}
+				ent.cacheID = 0
 				ent.lastAppliedOutcome = dppsLiveManifestDefinitive
 			} else {
 				cached = append([]string(nil), ent.models...)

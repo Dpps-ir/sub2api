@@ -8,8 +8,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"math/big"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"strconv"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -685,4 +688,71 @@ func TestDppsEffectiveAuthSecrets_RetainsShortExactCredentials(t *testing.T) {
 	require.True(t, DppsIDContainsAnySecret("K9X", secrets))
 	require.False(t, DppsIDContainsAnySecret("gpt-6.3-k9x", secrets))
 	require.False(t, DppsIDContainsAnySecret("gpt-6.3-astra", secrets))
+}
+
+func TestDppsCodexManifestSanitizesURLUserinfoColdAndCached(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("ETag", `"manifest-urlinfo-v1"`)
+		_, _ = w.Write([]byte(`{"models":[{"slug":"gpt-6.3-astra","display_name":"GPT-6.3 Astra","description":"See https://user:demo-pass@example.invalid/model","docs":"https://docs.example.invalid/models/@latest","meta":{"ref":"https://u2:demo-pass@example.invalid/n","https://u3:demo-pass@example.invalid/k":"v"}}],"notice":"https://u4:demo-pass@example.invalid/env","https://u5:demo-pass@example.invalid/ek":"v"}`))
+	}))
+	defer srv.Close()
+	t.Setenv("SUB2API_TEST_CHATGPT_BASE_URL", srv.URL)
+
+	svc := NewOpenAIGatewayService(
+		nil, nil, nil, nil, nil, nil, nil, &config.Config{RunMode: config.RunModeSimple},
+		nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil,
+	)
+	acc := &Account{
+		ID:          98,
+		Platform:    PlatformOpenAI,
+		Type:        AccountTypeOAuth,
+		Status:      StatusActive,
+		Schedulable: true,
+		Credentials: map[string]any{"access_token": "tok-urlinfo-manifest"},
+	}
+	assertClean := func(resp *OpenAIModelsResponse) {
+		t.Helper()
+		body := string(resp.Body)
+		require.Contains(t, body, `"gpt-6.3-astra"`)
+		require.Contains(t, body, `"GPT-6.3 Astra"`)
+		require.Contains(t, body, `https://docs.example.invalid/models/@latest`)
+		for _, bad := range []string{"demo-pass", "user:demo-pass", "u2:demo-pass", "u3:demo-pass", "u4:demo-pass", "u5:demo-pass"} {
+			require.NotContains(t, body, bad)
+		}
+	}
+
+	cold, liveCold, _, _, errCold := svc.DppsFetchCodexModelsManifestWithSeq(context.Background(), acc, "", "", false)
+	require.NoError(t, errCold)
+	require.True(t, liveCold)
+	assertClean(cold)
+
+	warm, liveWarm, _, _, errWarm := svc.DppsFetchCodexModelsManifestWithSeq(context.Background(), acc, "", "", false)
+	require.NoError(t, errWarm)
+	require.False(t, liveWarm)
+	assertClean(warm)
+	require.EqualValues(t, 1, calls.Load())
+}
+
+func TestDppsAccountRejectHistoryPruningFailsClosed(t *testing.T) {
+	svc := NewOpenAIGatewayService(
+		nil, nil, nil, nil, nil, nil, nil, &config.Config{RunMode: config.RunModeSimple},
+		nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil,
+	)
+	svc.DppsSetCatalogCacheAccountRejectLimit(2)
+	c := svc.dppsCatalogCache()
+	c.mu.Lock()
+	c.recordAccountRejectLocked(901, 2)
+	c.recordAccountRejectLocked(902, 3)
+	c.recordAccountRejectLocked(903, 4)
+	pruned := c.prunedRejectSeq
+	_, has901 := c.accountRejectSeq[901]
+	c.mu.Unlock()
+
+	require.GreaterOrEqual(t, pruned, uint64(2))
+	require.False(t, has901)
+	require.True(t, svc.DppsAnyAccountRejectedAfter(map[int64]uint64{901: 1}))
+	require.False(t, svc.DppsAnyAccountRejectedAfter(map[int64]uint64{904: 5}))
 }
