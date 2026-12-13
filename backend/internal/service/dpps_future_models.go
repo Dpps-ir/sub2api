@@ -1147,7 +1147,7 @@ var (
 	dppsSafeModelSlugRE     = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,127}$`)
 	dppsURLUserinfoRE       = regexp.MustCompile(`(?i)(?:[a-z][a-z0-9+.-]*:)?//[^\s/?#@]*@`)
 	dppsCredShapeRE         = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])(?:(?:bearer|basic|token|apikey|api_key|api-key)\s+[a-z0-9._~+/=-]{4,}|(?:bearer|basic|token|apikey|secret)\s*(?::|=)\s*\S+|(?:x-?api-?key|x-?auth-?token|x-?access-?token|api[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|id[_-]?token|session[_-]?token|client[_-]?secret|secret[_-]?key|private[_-]?key|password|passwd|cookie|set-cookie|authorization|proxy-authorization)\s*(?::|=|\s+)\s*\S+|(?:sk-[a-z0-9_-]{8,}|sk_(?:live|test)_[a-z0-9_-]{8,}|nsin_[a-z0-9_-]{8,}|github_pat_[a-z0-9_]{8,}|gh[pousr]_[a-z0-9]{8,}|glpat-[a-z0-9_-]{8,}|xai-[a-z0-9_-]{8,}|xox[baprs]-[a-z0-9-]{8,}|akia[0-9a-z]{12,}|aiza[0-9a-z_-]{16,}|eyj[a-z0-9_-]{8,}\.[a-z0-9_-]{8,}\.[a-z0-9_-]{6,}))`)
-	dppsG17ForbiddenModelRE = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])(?:seats?|agy|yeta|noqte|liara|1xai|nsin|usdt|tether)(?:$|[^a-z0-9])|(?:^|[^a-z0-9])(?:arvan|upstream)|(?:^|[^a-z0-9])openai(?:[^/a-z0-9]|$)|figma|nobitex|avalai|metisai|gapgpt|impeccable|dpps[ _.-]?pool|dpps[ _.-]?plan[ _.-]|plus[ _.-]?(?:seat|account|plan)|chatgpt[ _.-]?plus|chat[ _.-]?gpt|sub[ _.-]?2[ _.-]?api|9[ _.-]?router|nine[ _.-]?router|open[ _.-]?router|lite[ _.-]?llm|anti[ _.-]?gravity|usdt_toman|toman_per_usdt|toman_per_usd|spread_bps|(?:^|[^a-z0-9])(?:af|ag|bm|br|brx|bzl|cbai|cbcn|cc|cl|cu|cx|dv|el|gc|gcli|gh|gpse|if|kc|kgw|kr|mm|mmf|mmg|oc|ocz|qd|qdcn|tr|uc|ws|zd)/[a-z0-9]+(?:[.-][a-z0-9]+)+`)
+	dppsG17ForbiddenModelRE = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])(?:seats?|agy|yeta|noqte|liara|1xai|nsin|usdt|tether)(?:$|[^a-z0-9])|(?:^|[^a-z0-9])(?:arvan|upstream)|(?:^|[^a-z0-9])openai(?:[^/a-z0-9]|$)|figma|nobitex|avalai|metisai|gapgpt|impeccable|dpps[ _.-]?pool|dpps[ _.-]?plan[ _.-]|plus[ _.-]?(?:seat|account|plan)|chatgpt[ _.-]?plus|chat[ _.-]?gpt|sub[ _.-]?2[ _.-]?api|9[ _.-]?router|nine[ _.-]?router|open[ _.-]?router|lite[ _.-]?llm|anti[ _.-]?gravity|usdt_toman|toman_per_usdt|toman_per_usd|spread_bps|تتر|(?:^|[^a-z0-9])(?:af|ag|bm|br|brx|bzl|cbai|cbcn|cc|cl|cu|cx|dv|el|gc|gcli|gh|gpse|if|kc|kgw|kr|mm|mmf|mmg|oc|ocz|qd|qdcn|tr|uc|ws|zd)/[a-z0-9]+(?:[.-][a-z0-9]+)+`)
 )
 
 func dppsLooksLikeCredentialString(s string) bool {
@@ -1773,10 +1773,12 @@ func dppsCollectCredentialSecrets(v any, underSecretKey, inHeaderMap bool, out [
 				out = dppsExtractHeaderSecretValues(out, seen, val)
 				continue
 			}
-			isSecret := strings.Contains(lk, "token") || strings.Contains(lk, "key") ||
+			isChatGPTAcct := lk == "chatgpt_account_id" || lk == "chatgpt-account-id"
+			isSecret := isChatGPTAcct ||
+				strings.Contains(lk, "token") || strings.Contains(lk, "key") ||
 				strings.Contains(lk, "secret") || strings.Contains(lk, "pass") ||
 				strings.Contains(lk, "auth") || strings.Contains(lk, "cookie")
-			if isSecret && !strings.HasSuffix(lk, "_mode") && !strings.HasSuffix(lk, "_type") && !strings.HasSuffix(lk, "_url") && !strings.HasSuffix(lk, "_id") {
+			if isSecret && (isChatGPTAcct || (!strings.HasSuffix(lk, "_mode") && !strings.HasSuffix(lk, "_type") && !strings.HasSuffix(lk, "_url") && !strings.HasSuffix(lk, "_id"))) {
 				out = dppsAppendUniqueSecret(out, seen, val)
 			}
 		}
@@ -1784,18 +1786,22 @@ func dppsCollectCredentialSecrets(v any, underSecretKey, inHeaderMap bool, out [
 	case map[string]any:
 		for k, mv := range tv {
 			lk := strings.ToLower(strings.TrimSpace(k))
+			if !underSecretKey && !inHeaderMap && (lk == "model_mapping" || lk == "compact_model_mapping") {
+				continue
+			}
 			childHeaderMap := inHeaderMap || strings.Contains(lk, "header")
 			isScalar := false
 			switch mv.(type) {
 			case string:
 				isScalar = true
 			}
-			isSecretKey := underSecretKey ||
+			isChatGPTAcct := lk == "chatgpt_account_id" || lk == "chatgpt-account-id"
+			isSecretKey := underSecretKey || isChatGPTAcct ||
 				strings.Contains(lk, "token") || strings.Contains(lk, "key") ||
 				strings.Contains(lk, "secret") || strings.Contains(lk, "pass") ||
 				strings.Contains(lk, "auth") || strings.Contains(lk, "cookie") ||
 				strings.Contains(lk, "header")
-			if isScalar && !inHeaderMap && (strings.HasSuffix(lk, "_mode") || strings.HasSuffix(lk, "_type") || strings.HasSuffix(lk, "_url") || strings.HasSuffix(lk, "_id")) {
+			if isScalar && !inHeaderMap && !isChatGPTAcct && (strings.HasSuffix(lk, "_mode") || strings.HasSuffix(lk, "_type") || strings.HasSuffix(lk, "_url") || strings.HasSuffix(lk, "_id")) {
 				continue
 			}
 			if isScalar && inHeaderMap && dppsIsStandardNonSecretHeader(k) {
@@ -1810,12 +1816,23 @@ func dppsCollectCredentialSecrets(v any, underSecretKey, inHeaderMap bool, out [
 }
 
 func DppsAccountCredentialSecrets(account *Account) []string {
-	if account == nil || len(account.Credentials) == 0 {
+	if account == nil {
 		return nil
 	}
 	var out []string
 	seen := make(map[string]struct{})
-	return dppsCollectCredentialSecrets(account.Credentials, false, false, out, seen)
+	if len(account.Credentials) > 0 {
+		out = dppsCollectCredentialSecrets(account.Credentials, false, false, out, seen)
+	}
+	out = dppsAppendUniqueSecret(out, seen, account.GetChatGPTAccountID())
+	for _, key := range []string{"chatgpt_account_id", "chatgpt-account-id"} {
+		if raw, ok := account.Extra[key]; ok {
+			if s, ok := raw.(string); ok {
+				out = dppsAppendUniqueSecret(out, seen, s)
+			}
+		}
+	}
+	return out
 }
 
 func DppsIDContainsAnySecret(id string, secrets []string) bool {
@@ -2184,9 +2201,14 @@ func (s *OpenAIGatewayService) dppsFetchPinnedOpenAIModelsListWithMode(ctx conte
 			nonAuthoritative.Store(true)
 			return nil, perr
 		}
-		var credAcc *Account
-		if ca, cerr := resolveCredentialAccount(fetchCtx, s.accountRepo, account); cerr == nil {
-			credAcc = ca
+		if s.accountRepo == nil && account != nil && account.IsShadow() {
+			nonAuthoritative.Store(true)
+			return nil, errors.New("account credential verification failed for pinned OpenAI model listing")
+		}
+		credAcc, cerr := resolveCredentialAccount(fetchCtx, s.accountRepo, account)
+		if cerr != nil {
+			nonAuthoritative.Store(true)
+			return nil, cerr
 		}
 		credSecrets := DppsEffectiveAuthSecrets(account, credAcc, "", nil)
 		if filtered, stripped := dppsFilterSecretModelIDs(projected, credSecrets); stripped {
@@ -2281,6 +2303,44 @@ func (s *OpenAIGatewayService) dppsFetchPinnedOpenAIModelsListWithMode(ctx conte
 	}{Object: "list", Data: models})
 	if err != nil {
 		return nil, nil, false, err
+	}
+	seenSecret := make(map[string]struct{})
+	var allGroupSecrets []string
+	appendAccSecrets := func(acc *Account) error {
+		if acc == nil {
+			return nil
+		}
+		if s.accountRepo == nil && acc.IsShadow() {
+			return errors.New("account credential verification failed for pinned OpenAI model listing")
+		}
+		credAcc, cerr := resolveCredentialAccount(ctx, s.accountRepo, acc)
+		if cerr != nil {
+			return errors.New("account credential verification failed for pinned OpenAI model listing")
+		}
+		for _, sec := range DppsEffectiveAuthSecrets(acc, credAcc, "", nil) {
+			allGroupSecrets = dppsAppendUniqueSecret(allGroupSecrets, seenSecret, sec)
+		}
+		return nil
+	}
+	if s.accountRepo != nil && group != nil {
+		members, lerr := s.accountRepo.ListByGroup(ctx, group.ID)
+		if lerr != nil {
+			return nil, nil, false, errors.New("account credential verification failed for pinned OpenAI model listing")
+		}
+		for i := range members {
+			if err := appendAccSecrets(&members[i]); err != nil {
+				return nil, nil, false, err
+			}
+		}
+	}
+	for _, result := range usableResults {
+		if err := appendAccSecrets(result.account); err != nil {
+			return nil, nil, false, err
+		}
+	}
+	if filtered, stripped := dppsFilterSecretModelIDs(body, allGroupSecrets); stripped {
+		nonAuthoritative.Store(true)
+		body = filtered
 	}
 	response := &OpenAIModelsResponse{Body: body, ETag: codexModelsManifestBodyETag(body)}
 	return openAIModelsResponseForClient(response, ifNoneMatch), usableResults[0].account, !nonAuthoritative.Load(), nil

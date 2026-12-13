@@ -956,3 +956,46 @@ func TestDppsAccountRejectHistoryPruningFailsClosed(t *testing.T) {
 	require.True(t, svc.DppsAnyAccountRejectedAfter(map[int64]uint64{901: 1}))
 	require.False(t, svc.DppsAnyAccountRejectedAfter(map[int64]uint64{904: 5}))
 }
+
+func TestDppsChatGPTAccountIDAndPersianTetherSecretGuards(t *testing.T) {
+	require.False(t, DppsIsSafeModelID("تتر"))
+	require.False(t, DppsIsSafeModelID("gpt-6.3-تتر"))
+	require.True(t, dppsG17ForbiddenModelRE.MatchString("تتر"))
+	require.True(t, dppsG17ForbiddenModelRE.MatchString("gpt-6.3-تتر"))
+
+	accCreds := &Account{
+		ID:       951,
+		Platform: PlatformOpenAI,
+		Type:     AccountTypeOAuth,
+		Credentials: map[string]any{
+			"chatgpt_account_id": "acct-any-11",
+			"client_id":          "non-secret-client-id",
+			"model_mapping": map[string]any{
+				"key-alias-model": "gpt-6.3-astra",
+			},
+			"nested": map[string]string{
+				"chatgpt-account-id": "acct-str-22",
+				"tenant_id":          "non-secret-tenant-id",
+			},
+		},
+	}
+	secretsAny := DppsAccountCredentialSecrets(accCreds)
+	require.Contains(t, secretsAny, "acct-any-11")
+	require.Contains(t, secretsAny, "acct-str-22")
+	require.NotContains(t, secretsAny, "non-secret-client-id")
+	require.NotContains(t, secretsAny, "non-secret-tenant-id")
+	require.NotContains(t, secretsAny, "gpt-6.3-astra")
+
+	accExtraOnly := &Account{
+		ID:       952,
+		Platform: PlatformOpenAI,
+		Type:     AccountTypeOAuth,
+		Extra: map[string]any{
+			"chatgpt_account_id": "acct-extra-33",
+			"chatgpt-account-id": "acct-extra-44",
+		},
+	}
+	secretsExtra := DppsAccountCredentialSecrets(accExtraOnly)
+	require.Contains(t, secretsExtra, "acct-extra-33")
+	require.Contains(t, secretsExtra, "acct-extra-44")
+}

@@ -96,6 +96,7 @@ type DppsEventGroupModels struct {
 	Name        string
 	Models      []string
 	Unavailable bool
+	Secrets     []string `json:"-"`
 }
 
 // DppsEventsDataSource reads the state the worker needs (names, model lists, balances).
@@ -808,6 +809,22 @@ func (s *DppsEventsService) maybeCheckModels(ctx context.Context) {
 	s.CheckModels(ctx)
 }
 
+func dppsFilterSafeEventModelIDs(ids, secrets []string) ([]string, bool) {
+	if len(ids) == 0 {
+		return ids, false
+	}
+	out := make([]string, 0, len(ids))
+	stripped := false
+	for _, id := range ids {
+		if !DppsIsSafeModelID(id) || DppsIDContainsAnySecret(id, secrets) {
+			stripped = true
+			continue
+		}
+		out = append(out, id)
+	}
+	return out, stripped
+}
+
 // CheckModels emits models.changed for every group whose served list hash
 // differs from the last one sent. A group seen for the first time reports its
 // whole list as added.
@@ -832,14 +849,26 @@ func (s *DppsEventsService) CheckModels(ctx context.Context) {
 		if g.Unavailable {
 			continue
 		}
-		models := dppsSortedUnique(g.Models)
+		models, curStripped := dppsFilterSafeEventModelIDs(dppsSortedUnique(g.Models), g.Secrets)
+		if curStripped {
+			continue
+		}
 		h := dppsHashModelList(models)
 		epoch, ownerChanged, epochDirty := dppsEnsureGroupNameEpoch(&st, g.GroupID, g.Name)
 		if epochDirty {
 			changed = true
 		}
 		prev, had := st.Groups[key]
-		if had && prev.Hash == h && (prev.Name == "" || prev.Name == g.Name) && !ownerChanged {
+		safePrevModels, prevStripped := dppsFilterSafeEventModelIDs(dppsSortedUnique(prev.Models), g.Secrets)
+		if had && prevStripped && dppsHashModelList(safePrevModels) == h && (prev.Name == "" || prev.Name == g.Name) && !ownerChanged {
+			st.Groups[key] = dppsEventsGroupState{Hash: h, Models: models, Revision: prev.Revision, Name: g.Name}
+			if g.Name != "" && prev.Revision > st.GroupNameRevs[g.Name] {
+				st.GroupNameRevs[g.Name] = prev.Revision
+			}
+			changed = true
+			continue
+		}
+		if had && !prevStripped && prev.Hash == h && (prev.Name == "" || prev.Name == g.Name) && !ownerChanged {
 			if prev.Name == "" && g.Name != "" {
 				prev.Name = g.Name
 				st.Groups[key] = prev
@@ -851,7 +880,7 @@ func (s *DppsEventsService) CheckModels(ctx context.Context) {
 			}
 			continue
 		}
-		added, removed := dppsDiffSorted(prev.Models, models)
+		added, removed := dppsDiffSorted(safePrevModels, models)
 		baseRev := prev.Revision
 		if g.Name != "" && st.GroupNameRevs[g.Name] > baseRev {
 			baseRev = st.GroupNameRevs[g.Name]
@@ -934,8 +963,11 @@ func (s *DppsEventsService) EmitSnapshot(ctx context.Context, cfg *DppsEventsWeb
 			if g.Unavailable {
 				continue
 			}
+			models, curStripped := dppsFilterSafeEventModelIDs(dppsSortedUnique(g.Models), g.Secrets)
+			if curStripped {
+				continue
+			}
 			key := strconv.FormatInt(g.GroupID, 10)
-			models := dppsSortedUnique(g.Models)
 			h := dppsHashModelList(models)
 			epoch, ownerChanged, epochDirty := dppsEnsureGroupNameEpoch(&st, g.GroupID, g.Name)
 			if epochDirty {

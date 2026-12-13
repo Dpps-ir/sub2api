@@ -221,18 +221,18 @@ func (h *GatewayHandler) DppsServedModelIDs(ctx context.Context, group *service.
 
 	if platform == service.PlatformComposite && h.gatewayService != nil {
 		rawAvailable := h.compositeAvailableModels(ctx, groupID, "", true)
-		available, _, secComplete := h.dppsFilterAccountModelIDs(ctx, groupID, platform, rawAvailable)
-		if !secComplete {
-			return nil, errors.New("account credential verification failed for composite model listing")
+		available, availStripped, secComplete := h.dppsFilterAccountModelIDs(ctx, groupID, platform, rawAvailable)
+		if !secComplete || availStripped {
+			return nil, errors.New("composite models list contained filtered identifiers; not authoritative for events")
 		}
 		if group.ModelAllowlistEnabled() {
 			source := available
 			if len(source) == 0 {
 				source = defaultModelIDsForPlatform(service.PlatformComposite)
 			}
-			filtered, _, secComplete2 := h.dppsFilterAccountModelIDs(ctx, groupID, platform, group.ModelAllowlist.FilterForListing(source))
-			if !secComplete2 {
-				return nil, errors.New("account credential verification failed for composite model listing")
+			filtered, allowStripped, secComplete2 := h.dppsFilterAccountModelIDs(ctx, groupID, platform, group.ModelAllowlist.FilterForListing(source))
+			if !secComplete2 || allowStripped {
+				return nil, errors.New("composite models list contained filtered identifiers; not authoritative for events")
 			}
 			return filtered, nil
 		}
@@ -291,9 +291,9 @@ func (h *GatewayHandler) DppsServedModelIDs(ctx context.Context, group *service.
 	}
 
 	rawAvailable := h.gatewayService.GetAvailableModels(ctx, groupID, platform)
-	safeAvail, _, secComplete := h.dppsFilterAccountModelIDs(ctx, groupID, platform, rawAvailable)
-	if !secComplete {
-		return nil, errors.New("account credential verification failed for model listing")
+	safeAvail, availStripped, secComplete := h.dppsFilterAccountModelIDs(ctx, groupID, platform, rawAvailable)
+	if !secComplete || availStripped {
+		return nil, errors.New("models list contained filtered identifiers; not authoritative for events")
 	}
 	return dppsServedModelIDsFromAvailable(group, safeAvail), nil
 }

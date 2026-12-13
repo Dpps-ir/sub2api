@@ -62,9 +62,24 @@ func (d *dppsEventsDataSource) GroupModelLists(ctx context.Context) ([]DppsEvent
 				models = listed
 			}
 		} else {
-			models = d.gateway.GetAvailableModels(ctx, &id, g.Platform)
+			unavailable = true
 		}
-		out = append(out, DppsEventGroupModels{GroupID: g.ID, Name: g.Name, Models: models, Unavailable: unavailable})
+		var secrets []string
+		if d.gateway != nil {
+			var secComplete bool
+			secrets, secComplete = d.gateway.DppsGroupEffectiveAuthSecrets(ctx, &id, g.Platform)
+			if !secComplete {
+				unavailable = true
+				models = nil
+			}
+		}
+		out = append(out, DppsEventGroupModels{
+			GroupID:     g.ID,
+			Name:        g.Name,
+			Models:      models,
+			Unavailable: unavailable,
+			Secrets:     secrets,
+		})
 	}
 	return out, nil
 }

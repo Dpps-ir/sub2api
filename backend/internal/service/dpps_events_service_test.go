@@ -1058,3 +1058,184 @@ func TestDppsEventsService_RecreatedGroupIDSameNameContinuesRevision(t *testing.
 	require.Greater(t, lastData["group_epoch"].(float64), epoch3)
 	require.Greater(t, lastData["group_revision"].(float64), g0["group_revision"].(float64))
 }
+
+type dppsEvtGroupRepoStub struct {
+	GroupRepository
+	groups []Group
+}
+
+func (r *dppsEvtGroupRepoStub) ListActive(context.Context) ([]Group, error) {
+	return append([]Group(nil), r.groups...), nil
+}
+
+type dppsEvtAcctRepoStub struct {
+	AccountRepository
+	accounts []Account
+	byID     map[int64]Account
+}
+
+func (r *dppsEvtAcctRepoStub) ListSchedulableByGroupID(context.Context, int64) ([]Account, error) {
+	return append([]Account(nil), r.accounts...), nil
+}
+
+func (r *dppsEvtAcctRepoStub) GetByID(_ context.Context, id int64) (*Account, error) {
+	if acc, ok := r.byID[id]; ok {
+		return &acc, nil
+	}
+	return nil, ErrNoAvailableAccounts
+}
+
+func TestDppsEventsService_UpgradeSanitizationAndDataSourceFailClosed(t *testing.T) {
+	// 1. GroupModelLists fails closed (Unavailable: true, nil Models) when lister is nil or !secComplete.
+	SetDppsEventsServedModelsLister(nil)
+	t.Cleanup(func() { SetDppsEventsServedModelsLister(nil) })
+
+	parentID := int64(990)
+	shadowAcc := Account{
+		ID:              991,
+		Platform:        PlatformOpenAI,
+		Type:            AccountTypeOAuth,
+		Status:          StatusActive,
+		Schedulable:     true,
+		ParentAccountID: &parentID,
+		Credentials: map[string]any{
+			"model_mapping": map[string]any{
+				"gpt-6.3-astra":     "gpt-6.3-astra",
+				"gpt_liara_preview": "gpt-6.3-astra",
+			},
+		},
+	}
+	acctRepo := &dppsEvtAcctRepoStub{
+		accounts: []Account{shadowAcc},
+		byID: map[int64]Account{
+			parentID: {
+				ID:          parentID,
+				Platform:    PlatformOpenAI,
+				Type:        AccountTypeOAuth,
+				Status:      StatusActive,
+				Schedulable: false,
+				Credentials: map[string]any{
+					"access_token":       "tok-ds-secret",
+					"chatgpt_account_id": "acct-ds-990",
+				},
+			},
+		},
+	}
+	grpRepo := &dppsEvtGroupRepoStub{groups: []Group{{ID: 1, Name: "g-ds", Platform: PlatformOpenAI}}}
+	gw := NewGatewayService(acctRepo, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+	ds := NewDppsEventsDataSource(acctRepo, grpRepo, gw, nil, nil)
+	ctx := context.Background()
+
+	listsNil, err := ds.GroupModelLists(ctx)
+	require.NoError(t, err)
+	require.Len(t, listsNil, 1)
+	require.True(t, listsNil[0].Unavailable)
+	require.Empty(t, listsNil[0].Models)
+	require.Contains(t, listsNil[0].Secrets, "tok-ds-secret")
+	require.Contains(t, listsNil[0].Secrets, "acct-ds-990")
+
+	SetDppsEventsServedModelsLister(func(context.Context, *Group) ([]string, error) {
+		return []string{"gpt-6.3-astra"}, nil
+	})
+	delete(acctRepo.byID, parentID)
+	listsBadSec, err := ds.GroupModelLists(ctx)
+	require.NoError(t, err)
+	require.Len(t, listsBadSec, 1)
+	require.True(t, listsBadSec[0].Unavailable)
+	require.Empty(t, listsBadSec[0].Models)
+
+	// 2. CheckModels + EmitSnapshot upgrade sanitization:
+	//    - Dirty current g.Models -> treated as unavailable (no emit, prior state untouched).
+	//    - Seeded dirty prev.Models ("gpt_liara_preview", "opaque-acct-secret-99") with unchanged clean list
+	//      -> silently scrubs state while preserving Revision and emitting nothing.
+	//    - Seeded dirty prev.Models when another clean model changes -> clean added/removed only, zero leaked IDs.
+	h := dppsNewEvtHarness(t, nil, nil, nil)
+	h.configure(t, func(c *DppsEventsWebhookConfig) {
+		c.EventTypes = []string{DppsEventModelsChanged, DppsEventSnapshotDaily}
+		c.SnapshotTimeUTC = "13:00"
+	})
+	g1DirtyModels := []string{"gpt-6.3-astra", "gpt_liara_preview", "opaque-acct-secret-99"}
+	g2DirtyModels := []string{"gpt-6.3-astra", "gpt-6.4-old", "gpt_liara_preview", "opaque-acct-secret-99"}
+	seedState := dppsStateForTest(map[string]dppsEventsGroupState{
+		"1": {Hash: dppsHashModelList(g1DirtyModels), Models: g1DirtyModels, Revision: 5, Name: "g1"},
+		"2": {Hash: dppsHashModelList(g2DirtyModels), Models: g2DirtyModels, Revision: 7, Name: "g2"},
+	})
+	rawSeed, err := json.Marshal(seedState)
+	require.NoError(t, err)
+	h.repo.data[dppsSettingKeyEventsWebhookState] = string(rawSeed)
+
+	// (a) Unavailable or dirty g.Models must be treated as unavailable in both CheckModels and EmitSnapshot.
+	h.data.setGroups(
+		DppsEventGroupModels{GroupID: 1, Name: "g1", Unavailable: true},
+		DppsEventGroupModels{GroupID: 2, Name: "g2", Unavailable: true},
+	)
+	h.svc.CheckModels(ctx)
+	require.Empty(t, h.outbox.bodies(DppsEventModelsChanged))
+	stAfterUnavail := h.svc.loadState(ctx)
+	require.Equal(t, int64(5), stAfterUnavail.Groups["1"].Revision)
+	require.Equal(t, dppsHashModelList(g1DirtyModels), stAfterUnavail.Groups["1"].Hash)
+
+	h.data.setGroups(
+		DppsEventGroupModels{GroupID: 1, Name: "g1", Models: []string{"gpt-6.3-astra", "gpt_liara_preview"}, Secrets: []string{"opaque-acct-secret-99"}},
+		DppsEventGroupModels{GroupID: 2, Name: "g2", Models: []string{"gpt-6.3-astra", "opaque-acct-secret-99"}, Secrets: []string{"opaque-acct-secret-99"}},
+	)
+	h.svc.CheckModels(ctx)
+	require.Empty(t, h.outbox.bodies(DppsEventModelsChanged))
+	stAfterDirty := h.svc.loadState(ctx)
+	require.Equal(t, int64(5), stAfterDirty.Groups["1"].Revision)
+	require.Equal(t, dppsHashModelList(g1DirtyModels), stAfterDirty.Groups["1"].Hash)
+
+	h.svc.EmitSnapshot(ctx, &DppsEventsWebhookConfig{Enabled: true, EventTypes: []string{DppsEventSnapshotDaily}})
+	snaps := h.outbox.bodies(DppsEventSnapshotDaily)
+	require.Len(t, snaps, 1)
+	snapGroups, _ := snaps[0]["data"].(map[string]any)["groups"].([]any)
+	require.Empty(t, snapGroups)
+
+	// (b) Clean g1 (same clean models) silently scrubs persisted state & preserves rev=5;
+	//     clean g2 (gpt-6.4-old -> gpt-6.4-new) emits clean diff without leaking historical unsafe IDs.
+	h.data.setGroups(
+		DppsEventGroupModels{GroupID: 1, Name: "g1", Models: []string{"gpt-6.3-astra"}, Secrets: []string{"opaque-acct-secret-99"}},
+		DppsEventGroupModels{GroupID: 2, Name: "g2", Models: []string{"gpt-6.3-astra", "gpt-6.4-new"}, Secrets: []string{"opaque-acct-secret-99"}},
+	)
+	h.svc.CheckModels(ctx)
+	changes := h.outbox.bodies(DppsEventModelsChanged)
+	require.Len(t, changes, 1)
+	d2 := changes[0]["data"].(map[string]any)
+	require.EqualValues(t, 2, d2["group_id"])
+	require.Equal(t, []any{"gpt-6.4-new"}, d2["added"])
+	require.Equal(t, []any{"gpt-6.4-old"}, d2["removed"])
+	require.Equal(t, []any{"gpt-6.3-astra", "gpt-6.4-new"}, d2["models"])
+	require.EqualValues(t, 8, d2["group_revision"])
+	for _, ev := range changes {
+		rawEv, _ := json.Marshal(ev)
+		require.NotContains(t, string(rawEv), "gpt_liara_preview")
+		require.NotContains(t, string(rawEv), "opaque-acct-secret-99")
+	}
+
+	stClean := h.svc.loadState(ctx)
+	require.Equal(t, int64(5), stClean.Groups["1"].Revision)
+	require.Equal(t, []string{"gpt-6.3-astra"}, stClean.Groups["1"].Models)
+	require.Equal(t, dppsHashModelList([]string{"gpt-6.3-astra"}), stClean.Groups["1"].Hash)
+	require.Equal(t, int64(8), stClean.Groups["2"].Revision)
+	require.Equal(t, []string{"gpt-6.3-astra", "gpt-6.4-new"}, stClean.Groups["2"].Models)
+}
+
+func dppsStateForTest(groups map[string]dppsEventsGroupState) dppsEventsState {
+	nameRevs := make(map[string]int64, len(groups))
+	nameEpochs := make(map[string]int64, len(groups))
+	nameOwners := make(map[string]int64, len(groups))
+	for _, g := range groups {
+		if g.Name != "" {
+			nameRevs[g.Name] = g.Revision
+			nameEpochs[g.Name] = 1
+		}
+	}
+	nameOwners["g1"] = 1
+	nameOwners["g2"] = 2
+	return dppsEventsState{
+		Groups:          groups,
+		GroupNameRevs:   nameRevs,
+		GroupNameEpochs: nameEpochs,
+		GroupNameOwners: nameOwners,
+	}
+}

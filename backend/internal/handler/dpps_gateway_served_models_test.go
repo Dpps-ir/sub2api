@@ -3068,7 +3068,9 @@ func TestDppsPinnedOpenAIModelsHTTP_AmbiguousCaseFoldedKeysAndNilService(t *test
 
 	t.Run("outage_filters_opaque_mapped_credentials_g17_parity_and_lists_valid_underscore_astra", func(t *testing.T) {
 		parentOpaque := "parent-opaque-tok-alpha"
+		parentAcctID := "acct-alpha-secret"
 		directOpaque := "direct-opaque-key-beta"
+		directAcctID := "acct-beta-direct-secret"
 		parentID := int64(830)
 		parentAcc := service.Account{
 			ID:          parentID,
@@ -3077,7 +3079,7 @@ func TestDppsPinnedOpenAIModelsHTTP_AmbiguousCaseFoldedKeysAndNilService(t *test
 			Status:      service.StatusActive,
 			Schedulable: false,
 			Concurrency: 1,
-			Credentials: map[string]any{"access_token": parentOpaque, "chatgpt_account_id": "acct-alpha"},
+			Credentials: map[string]any{"access_token": parentOpaque, "chatgpt_account_id": parentAcctID},
 		}
 		shadowAcc := service.Account{
 			ID:              831,
@@ -3091,7 +3093,9 @@ func TestDppsPinnedOpenAIModelsHTTP_AmbiguousCaseFoldedKeysAndNilService(t *test
 				"model_mapping": map[string]any{
 					"gpt-6.1-sol": parentOpaque,
 					parentOpaque:  parentOpaque,
+					parentAcctID:  parentAcctID,
 					directOpaque:  directOpaque,
+					directAcctID:  directAcctID,
 				},
 			},
 		}
@@ -3106,6 +3110,9 @@ func TestDppsPinnedOpenAIModelsHTTP_AmbiguousCaseFoldedKeysAndNilService(t *test
 				"api_key":  directOpaque,
 				"base_url": "https://api.example.invalid/v1",
 			},
+			Extra: map[string]any{
+				"chatgpt_account_id": directAcctID,
+			},
 		}
 
 		var out503 atomic.Bool
@@ -3117,7 +3124,7 @@ func TestDppsPinnedOpenAIModelsHTTP_AmbiguousCaseFoldedKeysAndNilService(t *test
 				_, _ = w.Write([]byte(`{"error":{"message":"outage"}}`))
 				return
 			}
-			_, _ = w.Write([]byte(`{"models":[{"slug":"gpt-6.3_astra"},{"slug":"openai/gpt-6.3-astra"},{"slug":"gpt-6.3-unseated"},{"slug":"gpt-5.3-codex"},{"slug":"gpt-6.3-openai-preview"},{"slug":"gpt-6.3-liara-preview"},{"slug":"gpt_liara_preview"},{"slug":"gpt_noqte_1"},{"slug":"gpt_upstream_1"},{"slug":"gpt_agy_1"},{"slug":"gpt_1xai_1"},{"slug":"gpt-6.3-chatgpt-plus"},{"slug":"gpt_usdt_preview"},{"slug":"cx/gpt-6.3-astra"}]}`))
+			_, _ = w.Write([]byte(fmt.Sprintf(`{"models":[{"slug":"gpt-6.3_astra"},{"slug":"openai/gpt-6.3-astra"},{"slug":"gpt-6.3-unseated"},{"slug":"gpt-5.3-codex"},{"slug":"gpt-6.3-openai-preview"},{"slug":"gpt-6.3-liara-preview"},{"slug":"gpt_liara_preview"},{"slug":"gpt_noqte_1"},{"slug":"gpt_upstream_1"},{"slug":"gpt_agy_1"},{"slug":"gpt_1xai_1"},{"slug":"gpt-6.3-chatgpt-plus"},{"slug":"gpt_usdt_preview"},{"slug":"cx/gpt-6.3-astra"},{"slug":%q},{"slug":%q}]}`, parentAcctID, directAcctID)))
 		}))
 		defer srvOut.Close()
 		t.Setenv("SUB2API_TEST_CHATGPT_BASE_URL", srvOut.URL)
@@ -3149,7 +3156,9 @@ func TestDppsPinnedOpenAIModelsHTTP_AmbiguousCaseFoldedKeysAndNilService(t *test
 		require.Equal(t, "false", recOut.Header().Get("X-Models-Authoritative"))
 		require.Contains(t, recOut.Body.String(), `"gpt-6.1-sol"`)
 		require.NotContains(t, recOut.Body.String(), parentOpaque)
+		require.NotContains(t, recOut.Body.String(), parentAcctID)
 		require.NotContains(t, recOut.Body.String(), directOpaque)
+		require.NotContains(t, recOut.Body.String(), directAcctID)
 
 		// Shadow parent lookup failure must fail closed on custom mapped IDs while keeping known defaults non-authoritative.
 		delete(repo.byID, parentID)
@@ -3195,7 +3204,7 @@ func TestDppsPinnedOpenAIModelsHTTP_AmbiguousCaseFoldedKeysAndNilService(t *test
 		require.Equal(t, http.StatusOK, recUnp.Code, recUnp.Body.String())
 		require.Equal(t, "false", recUnp.Header().Get("X-Models-Authoritative"))
 		for _, bad := range []string{
-			parentOpaque, directOpaque,
+			parentOpaque, parentAcctID, directOpaque, directAcctID,
 			"gpt-6.3-openai-preview", "gpt-6.3-liara-preview", "gpt_liara_preview", "gpt_noqte_1", "gpt_upstream_1",
 			"gpt_agy_1", "gpt_1xai_1", "gpt-6.3-chatgpt-plus", "gpt_usdt_preview", "cx/gpt-6.3-astra",
 		} {
@@ -3255,6 +3264,185 @@ func TestDppsPinnedOpenAIModelsHTTP_AmbiguousCaseFoldedKeysAndNilService(t *test
 		require.Contains(t, recPin.Body.String(), `"openai/gpt-6.3-astra"`)
 		require.Contains(t, recPin.Body.String(), `"gpt-6.3-unseated"`)
 		require.Contains(t, recPin.Body.String(), `"gpt-5.3-codex"`)
+	})
+
+	t.Run("pinned_cross_contributor_secrets_and_shadow_owner_lookup_failure_fail_closed", func(t *testing.T) {
+		bOpaqueKey := "contrib-b-opaque-api-secret"
+		bAcctID := "acct-contrib-b-secret"
+		accA := newPinnedCodexAccount(841, service.StatusActive, true, false)
+		accA.Credentials["model_mapping"] = map[string]any{
+			"gpt-6.3-astra": "gpt-6.3-astra",
+			bOpaqueKey:      "gpt-6.3-astra",
+			bAcctID:         "gpt-6.3-astra",
+		}
+		accB := newPinnedCodexAccount(842, service.StatusActive, true, false)
+		accB.Credentials["api_key"] = bOpaqueKey
+		accB.Extra = map[string]any{"chatgpt_account_id": bAcctID}
+
+		pinGrp := &service.Group{
+			ID:       841,
+			Platform: service.PlatformOpenAI,
+			CodexModelsManifestConfig: service.GroupCodexModelsManifestConfig{
+				Enabled:    true,
+				AccountIDs: []int64{accA.ID, accB.ID},
+			},
+		}
+		up := &codexModelsPinnedHTTPUpstream{
+			bodies: map[int64]string{
+				accA.ID: `{"object":"list","data":[{"id":"gpt-6.3-astra"}]}`,
+				accB.ID: `{"object":"list","data":[{"id":"gpt-6.3-astra"}]}`,
+			},
+		}
+		og := dppsNewCustomPinnedOpenAISvc([]service.Account{accA, accB}, up)
+		h := &GatewayHandler{openAIGatewayService: og, maxAccountSwitches: 3}
+
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+		c.Set(string(middleware2.ContextKeyAPIKey), &service.APIKey{GroupID: &pinGrp.ID, Group: pinGrp})
+		h.Models(c)
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		require.Equal(t, "false", rec.Header().Get("X-Models-Authoritative"))
+		require.Contains(t, rec.Body.String(), `"gpt-6.3-astra"`)
+		require.NotContains(t, rec.Body.String(), bOpaqueKey)
+		require.NotContains(t, rec.Body.String(), bAcctID)
+
+		_, servedErr := h.DppsServedModelIDs(context.Background(), pinGrp)
+		require.Error(t, servedErr)
+
+		// Missing shadow owner on a pinned or non-contributing group member must fail closed.
+		missingParent := int64(849)
+		shadowOrphan := service.Account{
+			ID:              843,
+			Platform:        service.PlatformOpenAI,
+			Type:            service.AccountTypeOAuth,
+			Status:          service.StatusActive,
+			Schedulable:     true,
+			Concurrency:     1,
+			ParentAccountID: &missingParent,
+			Credentials:     map[string]any{},
+		}
+		repoOrphan := &dppsDelegatedTestRepo{
+			codexModelsFailoverAccountRepo: codexModelsFailoverAccountRepo{
+				accounts: []service.Account{accA, shadowOrphan},
+			},
+			byID: map[int64]service.Account{
+				accA.ID:         accA,
+				shadowOrphan.ID: shadowOrphan,
+			},
+		}
+		ogOrphan := service.NewOpenAIGatewayService(
+			repoOrphan,
+			nil, nil, nil, nil, nil, nil, &config.Config{RunMode: config.RunModeSimple}, nil, nil, nil, nil, nil,
+			up,
+			nil, nil, nil, nil, nil, nil, nil, nil,
+		)
+		hOrphan := &GatewayHandler{openAIGatewayService: ogOrphan, maxAccountSwitches: 3}
+
+		_, _, _, liveErr := ogOrphan.DppsFetchPinnedOpenAIModelsListLive(context.Background(), pinGrp, 3)
+		require.Error(t, liveErr)
+		_, orphanServedErr := hOrphan.DppsServedModelIDs(context.Background(), pinGrp)
+		require.Error(t, orphanServedErr)
+
+		recOrp := httptest.NewRecorder()
+		cOrp, _ := gin.CreateTestContext(recOrp)
+		cOrp.Request = httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+		cOrp.Set(string(middleware2.ContextKeyAPIKey), &service.APIKey{GroupID: &pinGrp.ID, Group: pinGrp})
+		hOrphan.Models(cOrp)
+		require.NotEqual(t, http.StatusOK, recOrp.Code)
+		require.Equal(t, "false", recOrp.Header().Get("X-Models-Authoritative"))
+
+		// Also when the failing shadow account is directly in CodexModelsManifestConfig.AccountIDs, fetch fails closed too.
+		pinGrpWithShadow := &service.Group{
+			ID:       843,
+			Platform: service.PlatformOpenAI,
+			CodexModelsManifestConfig: service.GroupCodexModelsManifestConfig{
+				Enabled:    true,
+				AccountIDs: []int64{accA.ID, shadowOrphan.ID},
+			},
+		}
+		_, _, _, liveShadowErr := ogOrphan.DppsFetchPinnedOpenAIModelsListLive(context.Background(), pinGrpWithShadow, 3)
+		require.Error(t, liveShadowErr)
+		_, shadowServedErr := hOrphan.DppsServedModelIDs(context.Background(), pinGrpWithShadow)
+		require.Error(t, shadowServedErr)
+	})
+
+	t.Run("composite_and_non_openai_dirty_mappings_fail_closed_in_served_ids_and_events", func(t *testing.T) {
+		dirtyAnthropic := service.Account{
+			ID:          851,
+			Platform:    service.PlatformAnthropic,
+			Type:        service.AccountTypeAPIKey,
+			Status:      service.StatusActive,
+			Schedulable: true,
+			Concurrency: 1,
+			Credentials: map[string]any{
+				"api_key": "sk-ant-secret-851",
+				"model_mapping": map[string]any{
+					"claude-sonnet-4-6": "claude-sonnet-4-6",
+					"gpt_liara_preview": "claude-sonnet-4-6",
+				},
+			},
+		}
+		dirtyCompositeRepo := &gatewayModelsAccountRepoStub{
+			byGroup: map[int64][]service.Account{
+				851: {dirtyAnthropic},
+				852: {dirtyAnthropic},
+			},
+		}
+		gwDirty := service.NewGatewayService(dirtyCompositeRepo, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+		hDirty := &GatewayHandler{gatewayService: gwDirty, maxAccountSwitches: 3}
+
+		antGrp := &service.Group{ID: 851, Name: "ant-dirty", Platform: service.PlatformAnthropic}
+		compGrp := &service.Group{ID: 852, Name: "comp-dirty", Platform: service.PlatformComposite}
+		compAllowGrp := &service.Group{
+			ID:             852,
+			Name:           "comp-allow",
+			Platform:       service.PlatformComposite,
+			ModelAllowlist: service.GroupModelAllowlist{Enabled: true, Models: []string{"claude-sonnet-4-6", "gpt_liara_preview"}},
+		}
+
+		_, antErr := hDirty.DppsServedModelIDs(context.Background(), antGrp)
+		require.Error(t, antErr)
+		_, compErr := hDirty.DppsServedModelIDs(context.Background(), compGrp)
+		require.Error(t, compErr)
+		_, compAllowErr := hDirty.DppsServedModelIDs(context.Background(), compAllowGrp)
+		require.Error(t, compAllowErr)
+
+		service.SetDppsEventsServedModelsLister(hDirty.DppsServedModelIDs)
+		t.Cleanup(func() { service.SetDppsEventsServedModelsLister(nil) })
+
+		ds := service.NewDppsEventsDataSource(
+			nil,
+			&dppsStaticGroupRepo{groups: []service.Group{*antGrp, *compGrp}},
+			gwDirty,
+			nil,
+			nil,
+		)
+		lists, lerr := ds.GroupModelLists(context.Background())
+		require.NoError(t, lerr)
+		require.Len(t, lists, 2)
+		require.True(t, lists[0].Unavailable)
+		require.True(t, lists[1].Unavailable)
+
+		// Clean composite & non-OpenAI groups succeed cleanly.
+		cleanAnt := dirtyAnthropic
+		cleanAnt.Credentials = map[string]any{
+			"api_key": "sk-ant-secret-851",
+			"model_mapping": map[string]any{
+				"claude-sonnet-4-6": "claude-sonnet-4-6",
+			},
+		}
+		dirtyCompositeRepo.byGroup[851] = []service.Account{cleanAnt}
+		dirtyCompositeRepo.byGroup[852] = []service.Account{cleanAnt}
+		gwClean := service.NewGatewayService(dirtyCompositeRepo, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+		hClean := &GatewayHandler{gatewayService: gwClean, maxAccountSwitches: 3}
+
+		antIDs, err := hClean.DppsServedModelIDs(context.Background(), antGrp)
+		require.NoError(t, err)
+		require.Equal(t, []string{"claude-sonnet-4-6"}, antIDs)
+		compIDs, err := hClean.DppsServedModelIDs(context.Background(), compGrp)
+		require.NoError(t, err)
+		require.Equal(t, []string{"claude-sonnet-4-6"}, compIDs)
 	})
 }
 
