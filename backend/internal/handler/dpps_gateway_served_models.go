@@ -626,7 +626,7 @@ func (h *GatewayHandler) dppsObserveLiveOpenAIModelsWithMode(ctx context.Context
 func (h *GatewayHandler) dppsMergeLiveOpenAIModelsWithStatus(ctx context.Context, apiKey *service.APIKey, platform string, available []string) ([]string, bool) {
 	if platform != service.PlatformOpenAI || apiKey == nil || apiKey.Group == nil ||
 		apiKey.Group.Platform != service.PlatformOpenAI || apiKey.Group.CodexModelsManifestConfig.Enabled {
-		return available, true
+		return dppsFilterNonCredentialIDs(available), true
 	}
 	if h == nil || h.openAIGatewayService == nil {
 		return dppsFilterNonCredentialIDs(available), false

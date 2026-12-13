@@ -1949,6 +1949,60 @@ func TestDppsPinnedOpenAIModelsHTTP_AmbiguousCaseFoldedKeysAndNilService(t *test
 		}
 		require.Equal(t, goodSlugs, gotPin)
 	})
+
+	t.Run("custom_header_and_cookie_and_metadata_secrets_never_cached_or_exposed", func(t *testing.T) {
+		hdrSecret := "aaaa-hdr-test-1111"
+		cookieSecret := "bbbb-cook-test-2222"
+		seat := newPinnedCodexAccount(752, service.StatusActive, true, false)
+		seat.Credentials = map[string]any{
+			"api_key":                "cccc-ak-test-3333",
+			"base_url":               "https://custhdr.example/v1",
+			"custom_headers_enabled": true,
+			"custom_headers":         map[string]any{"X-Tenant-Auth": "Token " + hdrSecret, "Cookie": "sid=" + cookieSecret},
+		}
+		up := &codexModelsPinnedHTTPUpstream{
+			bodies: map[int64]string{
+				752: fmt.Sprintf(`{"object":"list","meta":%q,"data":[{"id":"gpt-6.3-safe","description":%q},{"id":%q},{"id":%q}]}`,
+					cookieSecret, "desc "+hdrSecret, hdrSecret, cookieSecret),
+			},
+		}
+		og := service.NewOpenAIGatewayService(
+			codexModelsFailoverAccountRepo{accounts: []service.Account{seat}},
+			nil, nil, nil, nil, nil, nil, &config.Config{RunMode: config.RunModeSimple}, nil, nil, nil, nil, nil,
+			up,
+			nil, nil, nil, nil, nil, nil, nil, nil,
+		)
+		// Cold fetch + cache write.
+		r1, live1, comp1, err1 := og.DppsFetchCodexModelsManifestWithCompleteness(context.Background(), &seat, "", "", true)
+		require.NoError(t, err1)
+		require.True(t, live1)
+		require.False(t, comp1)
+		require.Contains(t, string(r1.Body), "gpt-6.3-safe")
+		require.NotContains(t, string(r1.Body), hdrSecret)
+		require.NotContains(t, string(r1.Body), cookieSecret)
+
+		// Warm cached read via handler /v1/models.
+		r2, live2, comp2, err2 := og.DppsFetchCodexModelsManifestWithCompleteness(context.Background(), &seat, "", "", false)
+		require.NoError(t, err2)
+		require.False(t, live2)
+		require.False(t, comp2)
+		require.Contains(t, string(r2.Body), "gpt-6.3-safe")
+		require.NotContains(t, string(r2.Body), hdrSecret)
+		require.NotContains(t, string(r2.Body), cookieSecret)
+	})
+
+	t.Run("non_openai_early_return_filters_g17_slugs", func(t *testing.T) {
+		h := &GatewayHandler{openAIGatewayService: nil}
+		nonOpenAIKey := &service.APIKey{Group: &service.Group{ID: 753, Platform: service.PlatformAnthropic}}
+		merged, auth := h.dppsMergeLiveOpenAIModelsWithStatus(
+			context.Background(),
+			nonOpenAIKey,
+			service.PlatformAnthropic,
+			[]string{"gpt-6.3-astra", "gpt-seat-6.3", "seat", "https://evil.example/v1/model"},
+		)
+		require.True(t, auth)
+		require.Equal(t, []string{"gpt-6.3-astra"}, merged)
+	})
 }
 
 type dppsDelegatedTestRepo struct {

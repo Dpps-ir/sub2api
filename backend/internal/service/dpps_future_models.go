@@ -284,6 +284,12 @@ type dppsCatalogEntry struct {
 	expiresAt    time.Time
 	staleUntil   time.Time
 	order        uint64
+	version      uint64
+}
+
+type dppsCatalogRefreshResult struct {
+	entry *dppsCatalogEntry
+	live  bool
 }
 
 type dppsCatalogCacheState uint8
@@ -392,9 +398,60 @@ func (c *dppsServiceCatalogCache) set(key string, entry dppsCatalogEntry, now ti
 	}
 	c.nextOrder++
 	entry.order = c.nextOrder
+	entry.version = c.nextOrder
 	entry.expiresAt = now.Add(openAIModelsCacheTTL)
 	entry.staleUntil = now.Add(openAIModelsCacheStaleTTL)
 	c.entries[key] = entry
+}
+
+func (c *dppsServiceCatalogCache) renewIfVersion(key string, prevVersion uint64, fallback dppsCatalogEntry, now time.Time) (*dppsCatalogEntry, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.entries == nil {
+		c.entries = make(map[string]dppsCatalogEntry)
+	}
+	if cur, ok := c.entries[key]; ok {
+		if cur.version != prevVersion {
+			copied := cur
+			return &copied, false
+		}
+		c.nextOrder++
+		cur.order = c.nextOrder
+		cur.expiresAt = now.Add(openAIModelsCacheTTL)
+		cur.staleUntil = now.Add(openAIModelsCacheStaleTTL)
+		c.entries[key] = cur
+		copied := cur
+		return &copied, true
+	}
+	if fallback.resp == nil || len(fallback.resp.Body) > openAIModelsCacheBodyLimit {
+		copied := fallback
+		return &copied, false
+	}
+	if len(c.entries) >= openAIModelsCacheMaxEntries {
+		oldestKey := ""
+		var oldestOrder uint64
+		for k, e := range c.entries {
+			if !now.Before(e.staleUntil) {
+				delete(c.entries, k)
+				continue
+			}
+			if oldestKey == "" || e.order < oldestOrder {
+				oldestKey = k
+				oldestOrder = e.order
+			}
+		}
+		if len(c.entries) >= openAIModelsCacheMaxEntries && oldestKey != "" {
+			delete(c.entries, oldestKey)
+		}
+	}
+	c.nextOrder++
+	fallback.order = c.nextOrder
+	fallback.version = c.nextOrder
+	fallback.expiresAt = now.Add(openAIModelsCacheTTL)
+	fallback.staleUntil = now.Add(openAIModelsCacheStaleTTL)
+	c.entries[key] = fallback
+	copied := fallback
+	return &copied, true
 }
 
 func (c *dppsServiceCatalogCache) refreshLive(ctx context.Context, cacheKey string, fetch func(ctx context.Context, ifNoneMatch string) (*dppsCatalogEntry, error)) (*dppsCatalogEntry, bool, error) {
@@ -416,9 +473,8 @@ func (c *dppsServiceCatalogCache) refreshLive(ctx context.Context, cacheKey stri
 		if ifNoneMatch == "" || cached == nil || cached.resp == nil || cached.resp.NotModified {
 			return nil, false, invalidOpenAIModelsList(fmt.Errorf("upstream returned 304 without a validated cached catalog"))
 		}
-		reused := *cached
-		c.set(cacheKey, reused, time.Now())
-		return &reused, true, nil
+		renewed, _ := c.renewIfVersion(cacheKey, cached.version, *cached, time.Now())
+		return renewed, true, nil
 	}
 	stored := *entry
 	c.set(cacheKey, stored, time.Now())
@@ -430,7 +486,7 @@ func (c *dppsServiceCatalogCache) refreshAsync(cacheKey string, fetch func(ctx c
 		cached, state := c.get(cacheKey, time.Now())
 		if state == dppsCatalogCacheFresh && cached != nil {
 			copied := *cached
-			return &copied, nil
+			return dppsCatalogRefreshResult{entry: &copied, live: false}, nil
 		}
 		bgCtx, cancel := context.WithTimeout(context.Background(), codexModelsManifestRequestTimeout)
 		defer cancel()
@@ -449,13 +505,12 @@ func (c *dppsServiceCatalogCache) refreshAsync(cacheKey string, fetch func(ctx c
 			if ifNoneMatch == "" || cached == nil || cached.resp == nil || cached.resp.NotModified {
 				return nil, invalidOpenAIModelsList(fmt.Errorf("upstream returned 304 without a validated cached catalog"))
 			}
-			reused := *cached
-			c.set(cacheKey, reused, time.Now())
-			return &reused, nil
+			renewed, _ := c.renewIfVersion(cacheKey, cached.version, *cached, time.Now())
+			return dppsCatalogRefreshResult{entry: renewed, live: true}, nil
 		}
 		stored := *entry
 		c.set(cacheKey, stored, time.Now())
-		return &stored, nil
+		return dppsCatalogRefreshResult{entry: &stored, live: true}, nil
 	})
 }
 
@@ -685,11 +740,11 @@ func (s *OpenAIGatewayService) DppsFetchCodexModelsManifestWithCompleteness(ctx 
 		if result.Err != nil {
 			return nil, false, false, result.Err
 		}
-		liveEntry, ok := result.Val.(*dppsCatalogEntry)
-		if !ok || liveEntry == nil || liveEntry.resp == nil {
+		res, ok := result.Val.(dppsCatalogRefreshResult)
+		if !ok || res.entry == nil || res.entry.resp == nil {
 			return nil, false, false, infraerrors.New(http.StatusInternalServerError, "OPENAI_CODEX_MODELS_REQUEST_FAILED", "invalid shared Codex models manifest result")
 		}
-		return openAIModelsResponseForClient(liveEntry.resp, ifNoneMatch), true, liveEntry.complete, nil
+		return openAIModelsResponseForClient(res.entry.resp, ifNoneMatch), res.live, res.entry.complete, nil
 	}
 }
 
@@ -735,9 +790,57 @@ func dppsAppendUniqueSecret(out []string, seen map[string]struct{}, raw string) 
 	return append(out, s)
 }
 
+func dppsExtractHeaderSecretValues(out []string, seen map[string]struct{}, rawVal string) []string {
+	val := strings.TrimSpace(rawVal)
+	out = dppsAppendUniqueSecret(out, seen, val)
+	low := strings.ToLower(val)
+	switch {
+	case strings.HasPrefix(low, "bearer "):
+		out = dppsAppendUniqueSecret(out, seen, val[7:])
+	case strings.HasPrefix(low, "basic "):
+		tok := strings.TrimSpace(val[6:])
+		out = dppsAppendUniqueSecret(out, seen, tok)
+		if dec, err := base64.StdEncoding.DecodeString(tok); err == nil {
+			if user, pass, ok := strings.Cut(string(dec), ":"); ok {
+				out = dppsAppendUniqueSecret(out, seen, user)
+				out = dppsAppendUniqueSecret(out, seen, pass)
+			}
+		}
+	}
+	for _, seg := range strings.FieldsFunc(val, func(r rune) bool {
+		return r == ';' || r == ',' || unicode.IsSpace(r)
+	}) {
+		p := strings.TrimSpace(seg)
+		lp := strings.ToLower(p)
+		switch lp {
+		case "bearer", "basic", "token", "apikey", "api_key", "oauth", "digest":
+			continue
+		}
+		out = dppsAppendUniqueSecret(out, seen, p)
+		if _, cv, ok := strings.Cut(p, "="); ok {
+			out = dppsAppendUniqueSecret(out, seen, cv)
+		}
+		if _, cv, ok := strings.Cut(p, ":"); ok {
+			out = dppsAppendUniqueSecret(out, seen, cv)
+		}
+	}
+	return out
+}
+
+func dppsIsStandardNonSecretHeader(name string) bool {
+	switch http.CanonicalHeaderKey(name) {
+	case "Accept", "Accept-Encoding", "Accept-Language", "Content-Type", "Content-Length",
+		"User-Agent", "Originator", "Version", "If-None-Match", "Cache-Control", "Connection", "Host":
+		return true
+	default:
+		return false
+	}
+}
+
 // DppsEffectiveAuthSecrets returns every unique sensitive token or header value
 // (length >= 4) associated with the scheduling account, resolved credential
-// account, explicit auth token, and outbound authentication headers.
+// account, explicit auth token, and outbound authentication headers (including
+// custom ApplyHeaderOverrides headers and individual cookie values).
 func DppsEffectiveAuthSecrets(account, credAccount *Account, authToken string, headers http.Header) []string {
 	var out []string
 	seen := make(map[string]struct{})
@@ -748,27 +851,80 @@ func DppsEffectiveAuthSecrets(account, credAccount *Account, authToken string, h
 		out = dppsAppendUniqueSecret(out, seen, s)
 	}
 	out = dppsAppendUniqueSecret(out, seen, authToken)
-	for _, hdr := range []string{"Authorization", "Proxy-Authorization", "X-Api-Key", "Api-Key", "X-Auth-Token", "Cookie", "ChatGPT-Account-ID"} {
-		for _, rawVal := range headers.Values(hdr) {
-			val := strings.TrimSpace(rawVal)
-			out = dppsAppendUniqueSecret(out, seen, val)
-			low := strings.ToLower(val)
-			switch {
-			case strings.HasPrefix(low, "bearer "):
-				out = dppsAppendUniqueSecret(out, seen, val[7:])
-			case strings.HasPrefix(low, "basic "):
-				tok := strings.TrimSpace(val[6:])
-				out = dppsAppendUniqueSecret(out, seen, tok)
-				if dec, err := base64.StdEncoding.DecodeString(tok); err == nil {
-					if user, pass, ok := strings.Cut(string(dec), ":"); ok {
-						out = dppsAppendUniqueSecret(out, seen, user)
-						out = dppsAppendUniqueSecret(out, seen, pass)
-					}
-				}
-			}
+	for hdr, vals := range headers {
+		if dppsIsStandardNonSecretHeader(hdr) {
+			continue
+		}
+		for _, rawVal := range vals {
+			out = dppsExtractHeaderSecretValues(out, seen, rawVal)
 		}
 	}
 	return out
+}
+
+func dppsSanitizeJSONValue(v any, idField string, isRootItem bool, secrets []string) (any, bool) {
+	switch tv := v.(type) {
+	case string:
+		if DppsIDContainsAnySecret(tv, secrets) || dppsCredShapeRE.MatchString(tv) {
+			return nil, true
+		}
+		return tv, false
+	case []any:
+		out := make([]any, 0, len(tv))
+		scrubbed := false
+		for _, elem := range tv {
+			cleaned, elemScrubbed := dppsSanitizeJSONValue(elem, "", false, secrets)
+			if elemScrubbed {
+				scrubbed = true
+				if cleaned == nil {
+					continue
+				}
+			}
+			out = append(out, cleaned)
+		}
+		return out, scrubbed
+	case map[string]any:
+		out := make(map[string]any, len(tv))
+		scrubbed := false
+		for k, mv := range tv {
+			if isRootItem && k == idField {
+				out[k] = mv
+				continue
+			}
+			cleaned, fieldScrubbed := dppsSanitizeJSONValue(mv, "", false, secrets)
+			if fieldScrubbed {
+				scrubbed = true
+				if cleaned == nil {
+					continue
+				}
+			}
+			out[k] = cleaned
+		}
+		return out, scrubbed
+	default:
+		return v, false
+	}
+}
+
+func dppsSanitizeRawJSONPayload(raw json.RawMessage, idField string, isRootItem bool, secrets []string) (json.RawMessage, bool, error) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var parsed any
+	if err := dec.Decode(&parsed); err != nil {
+		return nil, false, err
+	}
+	cleaned, scrubbed := dppsSanitizeJSONValue(parsed, idField, isRootItem, secrets)
+	if !scrubbed {
+		return raw, false, nil
+	}
+	if cleaned == nil {
+		return nil, true, nil
+	}
+	rebuilt, err := json.Marshal(cleaned)
+	if err != nil {
+		return nil, false, err
+	}
+	return json.RawMessage(rebuilt), true, nil
 }
 
 func dppsSanitizeOpenAIModelsBody(rawBody []byte, fromManifest bool, secrets []string) ([]byte, bool, error) {
@@ -851,7 +1007,30 @@ func dppsSanitizeOpenAIModelsBody(rawBody []byte, fromManifest bool, secrets []s
 		if ambiguous {
 			complete = false
 		}
-		kept = append(kept, rawItem)
+		cleanedItem, _, serr := dppsSanitizeRawJSONPayload(rawItem, idField, true, secrets)
+		if serr != nil {
+			complete = false
+			continue
+		}
+		kept = append(kept, cleanedItem)
+	}
+	for k, val := range envelope {
+		if k == field {
+			continue
+		}
+		cleanedVal, scrubbed, verr := dppsSanitizeRawJSONPayload(val, "", false, secrets)
+		if verr != nil {
+			complete = false
+			delete(envelope, k)
+			continue
+		}
+		if scrubbed {
+			if cleanedVal == nil {
+				delete(envelope, k)
+			} else {
+				envelope[k] = cleanedVal
+			}
+		}
 	}
 	marshaledList, err := json.Marshal(kept)
 	if err != nil {
@@ -865,39 +1044,77 @@ func dppsSanitizeOpenAIModelsBody(rawBody []byte, fromManifest bool, secrets []s
 	return rebuilt, complete, nil
 }
 
+func dppsCollectCredentialSecrets(v any, underSecretKey, inHeaderMap bool, out []string, seen map[string]struct{}) []string {
+	switch tv := v.(type) {
+	case string:
+		if inHeaderMap {
+			return dppsExtractHeaderSecretValues(out, seen, tv)
+		}
+		if underSecretKey {
+			return dppsAppendUniqueSecret(out, seen, tv)
+		}
+		return out
+	case []string:
+		for _, s := range tv {
+			out = dppsCollectCredentialSecrets(s, underSecretKey, inHeaderMap, out, seen)
+		}
+		return out
+	case []any:
+		for _, elem := range tv {
+			out = dppsCollectCredentialSecrets(elem, underSecretKey, inHeaderMap, out, seen)
+		}
+		return out
+	case map[string]string:
+		for k, val := range tv {
+			lk := strings.ToLower(strings.TrimSpace(k))
+			childInHeader := inHeaderMap && !dppsIsStandardNonSecretHeader(k)
+			if childInHeader {
+				out = dppsExtractHeaderSecretValues(out, seen, val)
+				continue
+			}
+			isSecret := strings.Contains(lk, "token") || strings.Contains(lk, "key") ||
+				strings.Contains(lk, "secret") || strings.Contains(lk, "pass") ||
+				strings.Contains(lk, "auth") || strings.Contains(lk, "cookie")
+			if isSecret && !strings.HasSuffix(lk, "_mode") && !strings.HasSuffix(lk, "_type") && !strings.HasSuffix(lk, "_url") && !strings.HasSuffix(lk, "_id") {
+				out = dppsAppendUniqueSecret(out, seen, val)
+			}
+		}
+		return out
+	case map[string]any:
+		for k, mv := range tv {
+			lk := strings.ToLower(strings.TrimSpace(k))
+			childHeaderMap := inHeaderMap || strings.Contains(lk, "header")
+			isScalar := false
+			switch mv.(type) {
+			case string:
+				isScalar = true
+			}
+			isSecretKey := underSecretKey ||
+				strings.Contains(lk, "token") || strings.Contains(lk, "key") ||
+				strings.Contains(lk, "secret") || strings.Contains(lk, "pass") ||
+				strings.Contains(lk, "auth") || strings.Contains(lk, "cookie") ||
+				strings.Contains(lk, "header")
+			if isScalar && !inHeaderMap && (strings.HasSuffix(lk, "_mode") || strings.HasSuffix(lk, "_type") || strings.HasSuffix(lk, "_url") || strings.HasSuffix(lk, "_id")) {
+				continue
+			}
+			if isScalar && inHeaderMap && dppsIsStandardNonSecretHeader(k) {
+				continue
+			}
+			out = dppsCollectCredentialSecrets(mv, isSecretKey, childHeaderMap, out, seen)
+		}
+		return out
+	default:
+		return out
+	}
+}
+
 func DppsAccountCredentialSecrets(account *Account) []string {
 	if account == nil || len(account.Credentials) == 0 {
 		return nil
 	}
 	var out []string
 	seen := make(map[string]struct{})
-	for k, v := range account.Credentials {
-		lk := strings.ToLower(strings.TrimSpace(k))
-		if !strings.Contains(lk, "token") &&
-			!strings.Contains(lk, "key") &&
-			!strings.Contains(lk, "secret") &&
-			!strings.Contains(lk, "pass") &&
-			!strings.Contains(lk, "auth") &&
-			!strings.Contains(lk, "cookie") {
-			continue
-		}
-		if strings.HasSuffix(lk, "_mode") || strings.HasSuffix(lk, "_type") || strings.HasSuffix(lk, "_url") || strings.HasSuffix(lk, "_id") {
-			continue
-		}
-		s, ok := v.(string)
-		if !ok {
-			continue
-		}
-		s = strings.TrimSpace(s)
-		if len(s) < 4 {
-			continue
-		}
-		if _, dup := seen[s]; !dup {
-			seen[s] = struct{}{}
-			out = append(out, s)
-		}
-	}
-	return out
+	return dppsCollectCredentialSecrets(account.Credentials, false, false, out, seen)
 }
 
 func DppsIDContainsAnySecret(id string, secrets []string) bool {
@@ -1196,14 +1413,14 @@ func (s *OpenAIGatewayService) dppsFetchOpenAIModelsListWithSource(ctx context.C
 		if result.Err != nil {
 			return nil, false, result.Err
 		}
-		liveEntry, ok := result.Val.(*dppsCatalogEntry)
-		if !ok || liveEntry == nil || liveEntry.resp == nil {
+		res, ok := result.Val.(dppsCatalogRefreshResult)
+		if !ok || res.entry == nil || res.entry.resp == nil {
 			return nil, false, infraerrors.New(http.StatusInternalServerError, "OPENAI_CODEX_MODELS_REQUEST_FAILED", "invalid shared OpenAI models result")
 		}
-		if liveEntry.resp.NotModified {
+		if res.entry.resp.NotModified {
 			return nil, false, invalidOpenAIModelsList(fmt.Errorf("upstream returned 304 without a cached catalog"))
 		}
-		return openAIModelsResponseForClient(liveEntry.resp, ""), liveEntry.complete, nil
+		return openAIModelsResponseForClient(res.entry.resp, ""), res.live && res.entry.complete, nil
 	}
 }
 

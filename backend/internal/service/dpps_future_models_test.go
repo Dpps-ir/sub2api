@@ -3,10 +3,12 @@
 package service
 
 import (
+	"context"
 	"math/big"
 	"path/filepath"
 	"strconv"
 	"testing"
+	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
@@ -327,4 +329,63 @@ func TestDppsFutureGPT6PlusEndToEndRoutingAndBilling(t *testing.T) {
 		}
 		require.Equal(t, "0.177.3", codexCLIVersion)
 	})
+}
+
+func TestDppsServiceCatalogCache_Delayed304AndAsyncLiveFlag(t *testing.T) {
+	c := &dppsServiceCatalogCache{entries: make(map[string]dppsCatalogEntry)}
+	key := "acct-overlap"
+
+	// Seed version 1 (clean, complete).
+	c.set(key, dppsCatalogEntry{
+		resp:         &OpenAIModelsResponse{Body: []byte(`{"models":[{"slug":"gpt-6.3-v1"}]}`), ETag: `"v1"`},
+		upstreamETag: `"up-v1"`,
+		complete:     true,
+	}, time.Now())
+
+	// Delayed 304 fetch captures v1 ETag, pauses, while a newer incomplete 200 (v2) commits.
+	entered304 := make(chan struct{})
+	release304 := make(chan struct{})
+	err304Ch := make(chan error, 1)
+	go func() {
+		_, _, err := c.refreshLive(context.Background(), key, func(_ context.Context, ifNoneMatch string) (*dppsCatalogEntry, error) {
+			require.Equal(t, `"up-v1"`, ifNoneMatch)
+			close(entered304)
+			<-release304
+			return &dppsCatalogEntry{resp: &OpenAIModelsResponse{NotModified: true}}, nil
+		})
+		err304Ch <- err
+	}()
+	<-entered304
+
+	// Newer incomplete 200 overwrites cache to version 2 while delayed 304 is in flight.
+	v2Body := []byte(`{"models":[{"slug":"gpt-6.3-v2"}]}`)
+	_, liveV2, errV2 := c.refreshLive(context.Background(), key, func(context.Context, string) (*dppsCatalogEntry, error) {
+		return &dppsCatalogEntry{
+			resp:         &OpenAIModelsResponse{Body: v2Body, ETag: `"v2"`},
+			upstreamETag: `"up-v2"`,
+			complete:     false,
+		}, nil
+	})
+	require.NoError(t, errV2)
+	require.True(t, liveV2)
+
+	// Unblock delayed 304: cache must retain v2 incomplete entry instead of overwriting with v1.
+	close(release304)
+	require.NoError(t, <-err304Ch)
+	got, state := c.get(key, time.Now())
+	require.Equal(t, dppsCatalogCacheFresh, state)
+	require.False(t, got.complete)
+	require.Equal(t, string(v2Body), string(got.resp.Body))
+
+	// refreshAsync inner fresh check must report live == false.
+	calledFetch := false
+	res := <-c.refreshAsync(key, func(context.Context, string) (*dppsCatalogEntry, error) {
+		calledFetch = true
+		return nil, nil
+	})
+	require.NoError(t, res.Err)
+	cr, ok := res.Val.(dppsCatalogRefreshResult)
+	require.True(t, ok)
+	require.False(t, cr.live)
+	require.False(t, calledFetch)
 }

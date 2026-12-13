@@ -593,8 +593,7 @@ func DppsValidateFutureGPT6PlusRawEffort(requestedModel, resolvedModel string, e
 	}
 	reqInfo := dppsInspectFutureGPT6PlusRaw(requestedModel)
 	resInfo := dppsInspectFutureGPT6PlusRaw(resolvedModel)
-	canonicalResolved := CanonicalizeOpenAIModelAliasSpelling(resolvedModel)
-	deferToLegacy := (resInfo.isKnownLegacy && reqInfo.isKnownLegacy && reqInfo.majorNum == resInfo.majorNum && reqInfo.minorNum == resInfo.minorNum && reqInfo.family == resInfo.family) || (canonicalResolved == "gpt-6-sol" && IsGPT61SolModelSpelling(requestedModel))
+	deferToLegacy := resInfo.isKnownLegacy && reqInfo.isKnownLegacy && reqInfo.majorNum == resInfo.majorNum && reqInfo.minorNum == resInfo.minorNum && reqInfo.family == resInfo.family
 	if resInfo.legacyRestrictedDisallowed {
 		return dppsRestrictedEffortErr(firstNonEmpty(resInfo.disallowedEff, "none"))
 	}
