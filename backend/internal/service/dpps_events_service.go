@@ -914,7 +914,7 @@ func dppsReconcileGroupState(st *dppsEventsState, g DppsEventGroupModels, models
 		return rev, epoch, added, nil, true, true
 
 	case legacyUnverified:
-		if len(rawAdded) == 0 && !ownerChanged && !nameChanged && !nameBehind && prev.Revision > 0 {
+		if safePrevHash == h && !ownerChanged && !nameChanged && !nameBehind && prev.Revision > 0 {
 			rev = prev.Revision
 			name := prev.Name
 			if g.Name != "" {

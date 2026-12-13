@@ -65,6 +65,11 @@ type dppsSelectorFailAfterOneRepo struct {
 	calls atomic.Int32
 }
 
+func (r *dppsSelectorFailAfterOneRepo) ListByGroup(_ context.Context, _ int64) ([]service.Account, error) {
+	r.calls.Add(1)
+	return nil, errors.New("db selector outage")
+}
+
 func (r *dppsSelectorFailAfterOneRepo) ListSchedulableByGroupID(_ context.Context, _ int64) ([]service.Account, error) {
 	r.calls.Add(1)
 	return nil, errors.New("db selector outage")
@@ -3505,6 +3510,59 @@ func TestDppsPinnedOpenAIModelsHTTP_AmbiguousCaseFoldedKeysAndNilService(t *test
 		require.NoError(t, json.Unmarshal(recSafe.Body.Bytes(), &safeObj))
 		require.EqualValues(t, 1715000000, safeObj["created"])
 	})
+
+	t.Run("same_member_numeric_created_secret_scrubbed_on_list_and_retrieve", func(t *testing.T) {
+		sameNumSecret := "1790234567"
+		accA := newPinnedCodexAccount(865, service.StatusActive, true, false)
+		accA.Credentials["api_key"] = sameNumSecret
+
+		pinGrp := &service.Group{
+			ID:       865,
+			Platform: service.PlatformOpenAI,
+			CodexModelsManifestConfig: service.GroupCodexModelsManifestConfig{
+				Enabled:    true,
+				AccountIDs: []int64{accA.ID},
+			},
+		}
+		up := &codexModelsPinnedHTTPUpstream{
+			bodies: map[int64]string{
+				accA.ID: `{"object":"list","data":[{"id":"gpt-6.3-astra","created":1790234567},{"id":"gpt-5.3-codex","created":1715000000}]}`,
+			},
+		}
+		og := dppsNewCustomPinnedOpenAISvc([]service.Account{accA}, up)
+		h := &GatewayHandler{openAIGatewayService: og, maxAccountSwitches: 3}
+
+		recList := requestModelForTest(h, pinGrp, "", "")
+		require.Equal(t, http.StatusOK, recList.Code, recList.Body.String())
+		require.Equal(t, "false", recList.Header().Get("X-Models-Authoritative"))
+		require.NotContains(t, recList.Body.String(), sameNumSecret)
+
+		var listPayload struct {
+			Data []map[string]any `json:"data"`
+		}
+		require.NoError(t, json.Unmarshal(recList.Body.Bytes(), &listPayload))
+		byID := make(map[string]map[string]any, len(listPayload.Data))
+		for _, item := range listPayload.Data {
+			id, _ := item["id"].(string)
+			byID[id] = item
+		}
+		require.Contains(t, byID, "gpt-6.3-astra")
+		_, hasCreated := byID["gpt-6.3-astra"]["created"]
+		require.False(t, hasCreated)
+		require.Contains(t, byID, "gpt-5.3-codex")
+		require.EqualValues(t, 1715000000, byID["gpt-5.3-codex"]["created"])
+
+		recRetrieve := requestModelForTest(h, pinGrp, "gpt-6.3-astra", "")
+		require.Equal(t, http.StatusOK, recRetrieve.Code, recRetrieve.Body.String())
+		require.Equal(t, "false", recRetrieve.Header().Get("X-Models-Authoritative"))
+		require.NotContains(t, recRetrieve.Body.String(), sameNumSecret)
+
+		var retrieveObj map[string]any
+		require.NoError(t, json.Unmarshal(recRetrieve.Body.Bytes(), &retrieveObj))
+		require.Equal(t, "gpt-6.3-astra", retrieveObj["id"])
+		_, hasRetrieveCreated := retrieveObj["created"]
+		require.False(t, hasRetrieveCreated)
+	})
 }
 
 type dppsDelegatedTestRepo struct {
@@ -3568,4 +3626,253 @@ func (r *dppsPhasedAccountRepo) ListByGroup(ctx context.Context, groupID int64) 
 
 func (r *dppsPhasedAccountRepo) ListModelAvailabilityCandidates(_ context.Context, _ *int64, _ []string, _ bool) ([]service.Account, error) {
 	return append([]service.Account(nil), r.byPh[r.phase.Load()]...), nil
+}
+
+type dppsSplitSchedulableGroupRepo struct {
+	codexModelsFailoverAccountRepo
+}
+
+func (r dppsSplitSchedulableGroupRepo) onlySchedulable() []service.Account {
+	out := make([]service.Account, 0, len(r.accounts))
+	for _, a := range r.accounts {
+		if a.Status == service.StatusActive && a.Schedulable {
+			out = append(out, a)
+		}
+	}
+	return out
+}
+
+func (r dppsSplitSchedulableGroupRepo) ListSchedulable(_ context.Context) ([]service.Account, error) {
+	return r.onlySchedulable(), nil
+}
+
+func (r dppsSplitSchedulableGroupRepo) ListSchedulableByGroupID(_ context.Context, _ int64) ([]service.Account, error) {
+	return r.onlySchedulable(), nil
+}
+
+func (r dppsSplitSchedulableGroupRepo) ListSchedulableByPlatform(_ context.Context, platform string) ([]service.Account, error) {
+	out := make([]service.Account, 0, len(r.accounts))
+	for _, a := range r.onlySchedulable() {
+		if a.Platform == platform {
+			out = append(out, a)
+		}
+	}
+	return out, nil
+}
+
+func (r dppsSplitSchedulableGroupRepo) ListSchedulableByGroupIDAndPlatform(_ context.Context, _ int64, platform string) ([]service.Account, error) {
+	out := make([]service.Account, 0, len(r.accounts))
+	for _, a := range r.onlySchedulable() {
+		if a.Platform == platform {
+			out = append(out, a)
+		}
+	}
+	return out, nil
+}
+
+func (r dppsSplitSchedulableGroupRepo) ListModelAvailabilityCandidates(_ context.Context, _ *int64, _ []string, _ bool) ([]service.Account, error) {
+	return r.onlySchedulable(), nil
+}
+
+func TestDppsOpenAIModelsHTTP_PausedMemberVendorShortSecretAndSiblingCatalogSecrets(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	t.Run("unpinned_paused_member_secret_scrubbed_in_mapping_and_live_manifest", func(t *testing.T) {
+		disabledSec := "disabled-member-opaque-val"
+		manifestSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("ETag", `"unpinned-paused-v1"`)
+			_, _ = w.Write([]byte(`{"models":[{"slug":"gpt-6.3-astra"},{"slug":"` + disabledSec + `"}]}`))
+		}))
+		defer manifestSrv.Close()
+		t.Setenv("SUB2API_TEST_CHATGPT_BASE_URL", manifestSrv.URL)
+
+		activeOAuth := service.Account{
+			ID:          871,
+			Name:        "active-oauth-871",
+			Platform:    service.PlatformOpenAI,
+			Type:        service.AccountTypeOAuth,
+			Status:      service.StatusActive,
+			Schedulable: true,
+			Priority:    1,
+			Concurrency: 1,
+			Credentials: map[string]any{
+				"access_token": "tok-active-871",
+				"model_mapping": map[string]any{
+					"gpt-6.3-astra": "gpt-6.3-astra",
+					disabledSec:     "gpt-6.3-astra",
+				},
+			},
+		}
+		disabledAcc := service.Account{
+			ID:          872,
+			Name:        "disabled-member-872",
+			Platform:    service.PlatformOpenAI,
+			Type:        service.AccountTypeAPIKey,
+			Status:      service.StatusDisabled,
+			Schedulable: false,
+			Priority:    2,
+			Concurrency: 1,
+			Credentials: map[string]any{
+				"api_key":  disabledSec,
+				"base_url": "https://disabled-872.example/v1",
+			},
+		}
+		repo := dppsSplitSchedulableGroupRepo{
+			codexModelsFailoverAccountRepo: codexModelsFailoverAccountRepo{
+				accounts: []service.Account{activeOAuth, disabledAcc},
+			},
+		}
+		grp := &service.Group{ID: 871, Platform: service.PlatformOpenAI}
+		og := service.NewOpenAIGatewayService(
+			repo,
+			nil, nil, nil, nil, nil, nil, &config.Config{RunMode: config.RunModeSimple}, nil, nil, nil, nil, nil,
+			nil,
+			nil, nil, nil, nil, nil, nil, nil, nil,
+		)
+		gw := service.NewGatewayService(repo, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+		h := &GatewayHandler{gatewayService: gw, openAIGatewayService: og, maxAccountSwitches: 3}
+
+		recList := requestModelForTest(h, grp, "", "")
+		require.Equal(t, http.StatusOK, recList.Code, recList.Body.String())
+		require.Equal(t, "false", recList.Header().Get("X-Models-Authoritative"))
+		require.NotContains(t, recList.Body.String(), disabledSec)
+		require.Contains(t, recList.Body.String(), `"gpt-6.3-astra"`)
+
+		recSecretRetrieve := requestModelForTest(h, grp, disabledSec, "")
+		require.Equal(t, http.StatusNotFound, recSecretRetrieve.Code, recSecretRetrieve.Body.String())
+		require.Contains(t, recSecretRetrieve.Body.String(), `"code":"model_not_found"`)
+		require.NotContains(t, recSecretRetrieve.Body.String(), `"object":"model"`)
+		require.NotContains(t, recSecretRetrieve.Body.String(), "tok-active-871")
+
+		recCleanRetrieve := requestModelForTest(h, grp, "gpt-6.3-astra", "")
+		require.Equal(t, http.StatusOK, recCleanRetrieve.Code, recCleanRetrieve.Body.String())
+	})
+
+	t.Run("pinned_and_unpinned_vendor_qualified_short_secret_k9x", func(t *testing.T) {
+		acc := newPinnedCodexAccount(875, service.StatusActive, true, false)
+		acc.Credentials["api_key"] = "k9x"
+		acc.Credentials["model_mapping"] = map[string]any{
+			"openai/k9x":         "gpt-6.3-astra",
+			"openai/gpt-6.3-k9x": "gpt-6.3-astra",
+			"gpt-6.3-astra":      "gpt-6.3-astra",
+		}
+		up := &codexModelsPinnedHTTPUpstream{
+			bodies: map[int64]string{
+				acc.ID: `{"object":"list","data":[{"id":"openai/k9x"},{"id":"openai/gpt-6.3-k9x"},{"id":"gpt-6.3-astra"}]}`,
+			},
+		}
+		repo := codexModelsFailoverAccountRepo{accounts: []service.Account{acc}}
+		og := service.NewOpenAIGatewayService(
+			repo,
+			nil, nil, nil, nil, nil, nil, &config.Config{RunMode: config.RunModeSimple}, nil, nil, nil, nil, nil,
+			up,
+			nil, nil, nil, nil, nil, nil, nil, nil,
+		)
+		gw := service.NewGatewayService(repo, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+		h := &GatewayHandler{gatewayService: gw, openAIGatewayService: og, maxAccountSwitches: 3}
+
+		assertShortSecret := func(t *testing.T, grp *service.Group) {
+			t.Helper()
+			recList := requestModelForTest(h, grp, "", "")
+			require.Equal(t, http.StatusOK, recList.Code, recList.Body.String())
+			require.Equal(t, "false", recList.Header().Get("X-Models-Authoritative"))
+			require.NotContains(t, recList.Body.String(), `"openai/k9x"`)
+			require.Contains(t, recList.Body.String(), `"openai/gpt-6.3-k9x"`)
+
+			recBad := requestModelForTest(h, grp, "openai/k9x", "")
+			require.Equal(t, http.StatusNotFound, recBad.Code, recBad.Body.String())
+			require.Contains(t, recBad.Body.String(), `"code":"model_not_found"`)
+			require.NotContains(t, recBad.Body.String(), `"object":"model"`)
+
+			recOK := requestModelForTest(h, grp, "openai/gpt-6.3-k9x", "")
+			require.Equal(t, http.StatusOK, recOK.Code, recOK.Body.String())
+		}
+
+		assertShortSecret(t, &service.Group{
+			ID:       875,
+			Platform: service.PlatformOpenAI,
+			CodexModelsManifestConfig: service.GroupCodexModelsManifestConfig{
+				Enabled:    true,
+				AccountIDs: []int64{acc.ID},
+			},
+		})
+		assertShortSecret(t, &service.Group{
+			ID:       876,
+			Platform: service.PlatformOpenAI,
+		})
+	})
+
+	t.Run("upstream_sibling_access_token_stripped_cold_and_cached", func(t *testing.T) {
+		// 1. Standard /v1/models upstream JSON with access_token in envelope and another item.
+		apiAcc := newPinnedCodexAccount(877, service.StatusActive, true, false)
+		apiUp := &codexModelsPinnedHTTPUpstream{
+			bodies: map[int64]string{
+				apiAcc.ID: `{"object":"list","access_token":"sib-env-tok-alpha","data":[{"id":"gpt-6.3-astra","access_token":"sib-item-tok-beta"},{"id":"sib-env-tok-alpha"},{"id":"sib-item-tok-beta"}]}`,
+			},
+		}
+		ogAPI := dppsNewCustomPinnedOpenAISvc([]service.Account{apiAcc}, apiUp)
+		hAPI := &GatewayHandler{openAIGatewayService: ogAPI, maxAccountSwitches: 3}
+		pinGrpAPI := &service.Group{
+			ID:       877,
+			Platform: service.PlatformOpenAI,
+			CodexModelsManifestConfig: service.GroupCodexModelsManifestConfig{
+				Enabled:    true,
+				AccountIDs: []int64{apiAcc.ID},
+			},
+		}
+		for pass := 0; pass < 2; pass++ {
+			rec := requestModelForTest(hAPI, pinGrpAPI, "", "")
+			require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+			require.Equal(t, "false", rec.Header().Get("X-Models-Authoritative"))
+			for _, bad := range []string{"access_token", "sib-env-tok-alpha", "sib-item-tok-beta"} {
+				require.NotContains(t, rec.Body.String(), bad)
+			}
+			require.Contains(t, rec.Body.String(), `"gpt-6.3-astra"`)
+		}
+		recAPI404 := requestModelForTest(hAPI, pinGrpAPI, "sib-env-tok-alpha", "")
+		require.Equal(t, http.StatusNotFound, recAPI404.Code)
+
+		// 2. Codex manifest OAuth JSON with access_token in envelope and another entry.
+		manifestSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("ETag", `"sib-manifest-v1"`)
+			_, _ = w.Write([]byte(`{"access_token":"man-env-tok-alpha","models":[{"slug":"gpt-6.3-astra","access_token":"man-item-tok-beta"},{"slug":"man-env-tok-alpha"},{"slug":"man-item-tok-beta"}]}`))
+		}))
+		defer manifestSrv.Close()
+		t.Setenv("SUB2API_TEST_CHATGPT_BASE_URL", manifestSrv.URL)
+
+		oauthAcc := service.Account{
+			ID:          878,
+			Name:        "oauth-sib-878",
+			Platform:    service.PlatformOpenAI,
+			Type:        service.AccountTypeOAuth,
+			Status:      service.StatusActive,
+			Schedulable: true,
+			Priority:    1,
+			Concurrency: 1,
+			Credentials: map[string]any{"access_token": "tok-local-oauth-878"},
+		}
+		ogOAuth := dppsNewCustomPinnedOpenAISvc([]service.Account{oauthAcc}, nil)
+		hOAuth := &GatewayHandler{openAIGatewayService: ogOAuth, maxAccountSwitches: 3}
+		pinGrpOAuth := &service.Group{
+			ID:       878,
+			Platform: service.PlatformOpenAI,
+			CodexModelsManifestConfig: service.GroupCodexModelsManifestConfig{
+				Enabled:    true,
+				AccountIDs: []int64{oauthAcc.ID},
+			},
+		}
+		for pass := 0; pass < 2; pass++ {
+			rec := requestModelForTest(hOAuth, pinGrpOAuth, "", "")
+			require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+			require.Equal(t, "false", rec.Header().Get("X-Models-Authoritative"))
+			for _, bad := range []string{"access_token", "man-env-tok-alpha", "man-item-tok-beta"} {
+				require.NotContains(t, rec.Body.String(), bad)
+			}
+			require.Contains(t, rec.Body.String(), `"gpt-6.3-astra"`)
+		}
+		recOAuth404 := requestModelForTest(hOAuth, pinGrpOAuth, "man-item-tok-beta", "")
+		require.Equal(t, http.StatusNotFound, recOAuth404.Code)
+	})
 }

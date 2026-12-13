@@ -119,12 +119,12 @@ func dppsFilterModelIDsWithSecrets(ids, secrets []string) ([]string, bool) {
 	return out, stripped
 }
 
-func (h *GatewayHandler) dppsCollectGroupSecrets(ctx context.Context, groupID *int64, platform string) ([]string, bool) {
-	if h != nil && h.gatewayService != nil {
-		return h.gatewayService.DppsGroupEffectiveAuthSecrets(ctx, groupID, platform)
+func (h *GatewayHandler) dppsCollectGroupSecrets(ctx context.Context, groupID *int64, _ string) ([]string, bool) {
+	if h != nil && h.gatewayService != nil && h.gatewayService.DppsHasAccountRepo() {
+		return h.gatewayService.DppsAllGroupEffectiveAuthSecrets(ctx, groupID)
 	}
-	if h != nil && h.openAIGatewayService != nil {
-		return h.openAIGatewayService.DppsGroupEffectiveAuthSecrets(ctx, groupID, platform)
+	if h != nil && h.openAIGatewayService != nil && h.openAIGatewayService.DppsHasAccountRepo() {
+		return h.openAIGatewayService.DppsAllGroupEffectiveAuthSecrets(ctx, groupID)
 	}
 	return nil, true
 }

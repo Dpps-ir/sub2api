@@ -697,7 +697,11 @@ func TestDppsEffectiveAuthSecrets_RetainsShortExactCredentials(t *testing.T) {
 	require.Contains(t, secrets, "k9x")
 	require.True(t, DppsIDContainsAnySecret("k9x", secrets))
 	require.True(t, DppsIDContainsAnySecret("K9X", secrets))
+	require.True(t, DppsIDContainsAnySecret("openai/k9x", secrets))
+	require.True(t, DppsIDContainsAnySecret("openai/K9X", secrets))
+	require.True(t, DppsIDContainsAnySecret("vendor/openai/k9x", secrets))
 	require.False(t, DppsIDContainsAnySecret("gpt-6.3-k9x", secrets))
+	require.False(t, DppsIDContainsAnySecret("openai/gpt-6.3-k9x", secrets))
 	require.False(t, DppsIDContainsAnySecret("gpt-6.3-astra", secrets))
 }
 
@@ -998,4 +1002,52 @@ func TestDppsChatGPTAccountIDAndPersianTetherSecretGuards(t *testing.T) {
 	secretsExtra := DppsAccountCredentialSecrets(accExtraOnly)
 	require.Contains(t, secretsExtra, "acct-extra-33")
 	require.Contains(t, secretsExtra, "acct-extra-44")
+}
+
+func TestDppsSanitizeOpenAIModelsBody_SiblingAccessTokenStrippedAndAuthorityCleared(t *testing.T) {
+	// 1. Standard /v1/models JSON: envelope and sibling item sensitive values (including Bearer)
+	//    strip matching sibling model IDs and clear complete=true, without splitting opaque tokens on ':'/'='.
+	rawModels := []byte(`{` +
+		`"object":"list",` +
+		`"access_token":"env-sib-tok-alpha",` +
+		`"authorization":"Bearer bearer-sib-tok-gamma",` +
+		`"api_credential":"opaque:colon=eq",` +
+		`"data":[` +
+		`{"id":"gpt-6.3-astra","access_token":"item-sib-tok-beta","api_key":"opaque:colon=eq"},` +
+		`{"id":"env-sib-tok-alpha"},` +
+		`{"id":"item-sib-tok-beta"},` +
+		`{"id":"bearer-sib-tok-gamma"},` +
+		`{"id":"gpt-6.3-colon"}` +
+		`]}`)
+	sanitizedModels, completeModels, err := dppsSanitizeOpenAIModelsBody(rawModels, false, nil)
+	require.NoError(t, err)
+	require.False(t, completeModels)
+	for _, bad := range []string{"access_token", "env-sib-tok-alpha", "item-sib-tok-beta", "bearer-sib-tok-gamma", "opaque:colon=eq"} {
+		require.NotContains(t, string(sanitizedModels), bad)
+	}
+	require.Contains(t, string(sanitizedModels), `"gpt-6.3-astra"`)
+	require.Contains(t, string(sanitizedModels), `"gpt-6.3-colon"`)
+
+	// Verify opaque token under sensitive key does not split on ':' or '='.
+	parsed := map[string]any{"api_key": "opaque:colonpart=eqpart"}
+	collected := dppsCollectBodySensitiveValues(parsed, false, false, nil, make(map[string]struct{}))
+	require.Contains(t, collected, "opaque:colonpart=eqpart")
+	require.NotContains(t, collected, "colonpart")
+	require.NotContains(t, collected, "eqpart")
+
+	// 2. Codex manifest JSON: envelope and sibling item sensitive values strip sibling slugs and set complete=false.
+	rawManifest := []byte(`{` +
+		`"access_token":"man-env-sib-alpha",` +
+		`"models":[` +
+		`{"slug":"gpt-6.3-astra","access_token":"man-item-sib-beta"},` +
+		`{"slug":"man-env-sib-alpha"},` +
+		`{"slug":"man-item-sib-beta"}` +
+		`]}`)
+	sanitizedManifest, completeManifest, err := dppsSanitizeOpenAIModelsBody(rawManifest, true, nil)
+	require.NoError(t, err)
+	require.False(t, completeManifest)
+	for _, bad := range []string{"access_token", "man-env-sib-alpha", "man-item-sib-beta"} {
+		require.NotContains(t, string(sanitizedManifest), bad)
+	}
+	require.Contains(t, string(sanitizedManifest), `"gpt-6.3-astra"`)
 }

@@ -1362,6 +1362,9 @@ func dppsIsSensitiveJSONFieldName(k string) bool {
 	if lk == "" {
 		return false
 	}
+	if lk == "chatgpt_account_id" || lk == "chatgpt-account-id" {
+		return true
+	}
 	if dppsSensitiveJSONFieldNameRE.MatchString(lk) {
 		return true
 	}
@@ -1624,6 +1627,62 @@ func dppsSanitizeRawJSONPayload(raw json.RawMessage, idField string, isRootItem 
 	return json.RawMessage(rebuilt), scrubbed, nil
 }
 
+func dppsCollectBodySensitiveValues(v any, underSensitive, inHeaderMap bool, out []string, seen map[string]struct{}) []string {
+	switch tv := v.(type) {
+	case map[string]any:
+		for k, mv := range tv {
+			lk := strings.ToLower(strings.TrimSpace(k))
+			_, isMap := mv.(map[string]any)
+			_, isSlice := mv.([]any)
+			if !isMap && !isSlice && inHeaderMap && dppsIsStandardNonSecretHeader(k) {
+				continue
+			}
+			childHdr := inHeaderMap || strings.Contains(lk, "header")
+			childSens := underSensitive || dppsIsSensitiveJSONFieldName(k)
+			out = dppsCollectBodySensitiveValues(mv, childSens, childHdr, out, seen)
+		}
+		return out
+	case []any:
+		for _, elem := range tv {
+			out = dppsCollectBodySensitiveValues(elem, underSensitive, inHeaderMap, out, seen)
+		}
+		return out
+	case string:
+		if inHeaderMap {
+			return dppsExtractHeaderSecretValues(out, seen, tv)
+		}
+		if underSensitive {
+			out = dppsAppendUniqueSecret(out, seen, tv)
+			trimmed := strings.TrimSpace(tv)
+			low := strings.ToLower(trimmed)
+			switch {
+			case strings.HasPrefix(low, "bearer "):
+				out = dppsAppendUniqueSecret(out, seen, strings.TrimSpace(trimmed[7:]))
+			case strings.HasPrefix(low, "basic "):
+				tok := strings.TrimSpace(trimmed[6:])
+				out = dppsAppendUniqueSecret(out, seen, tok)
+				if dec, err := base64.StdEncoding.DecodeString(tok); err == nil {
+					if user, pass, ok := strings.Cut(string(dec), ":"); ok {
+						out = dppsAppendUniqueSecret(out, seen, user)
+						out = dppsAppendUniqueSecret(out, seen, pass)
+					}
+				}
+			}
+		}
+		return out
+	case json.Number:
+		if underSensitive {
+			cands, _ := dppsCanonicalJSONNumberStrings(tv.String())
+			for _, cand := range cands {
+				out = dppsAppendUniqueSecret(out, seen, cand)
+			}
+		}
+		return out
+	default:
+		return out
+	}
+}
+
 func dppsSanitizeOpenAIModelsBody(rawBody []byte, fromManifest bool, secrets []string) ([]byte, bool, error) {
 	field, idField := "data", "id"
 	if fromManifest {
@@ -1685,6 +1744,31 @@ func dppsSanitizeOpenAIModelsBody(rawBody []byte, fromManifest bool, secrets []s
 	if err := json.Unmarshal(trimmed, &entries); err != nil {
 		return nil, false, err
 	}
+	seenSecrets := make(map[string]struct{}, len(secrets))
+	effectiveSecrets := make([]string, 0, len(secrets))
+	for _, sec := range secrets {
+		effectiveSecrets = dppsAppendUniqueSecret(effectiveSecrets, seenSecrets, sec)
+	}
+	for k, val := range envelope {
+		if k == field {
+			continue
+		}
+		if parsedVal, perr := dppsDecodeStrictJSONPayload(val); perr == nil {
+			lk := strings.ToLower(strings.TrimSpace(k))
+			effectiveSecrets = dppsCollectBodySensitiveValues(
+				parsedVal,
+				dppsIsSensitiveJSONFieldName(k),
+				strings.Contains(lk, "header"),
+				effectiveSecrets,
+				seenSecrets,
+			)
+		}
+	}
+	for _, rawItem := range entries {
+		if parsedItem, perr := dppsDecodeStrictJSONPayload(rawItem); perr == nil {
+			effectiveSecrets = dppsCollectBodySensitiveValues(parsedItem, false, false, effectiveSecrets, seenSecrets)
+		}
+	}
 	complete := fieldCount == 1
 	kept := make([]json.RawMessage, 0, len(entries))
 	for _, rawItem := range entries {
@@ -1697,14 +1781,17 @@ func dppsSanitizeOpenAIModelsBody(rawBody []byte, fromManifest bool, secrets []s
 			complete = false
 			continue
 		}
-		if strings.Contains(id, "*") || !DppsIsSafeModelID(id) || DppsIDContainsAnySecret(id, secrets) {
+		if strings.Contains(id, "*") || !DppsIsSafeModelID(id) || DppsIDContainsAnySecret(id, effectiveSecrets) {
 			complete = false
 			continue
 		}
 		if ambiguous {
 			complete = false
 		}
-		cleanedItem, _, serr := dppsSanitizeRawJSONPayload(rawItem, idField, true, secrets)
+		cleanedItem, itemScrubbed, serr := dppsSanitizeRawJSONPayload(rawItem, idField, true, effectiveSecrets)
+		if itemScrubbed && dppsItemScrubbedPublicField(rawItem, effectiveSecrets) {
+			complete = false
+		}
 		if serr != nil || cleanedItem == nil {
 			complete = false
 			continue
@@ -1715,11 +1802,11 @@ func dppsSanitizeOpenAIModelsBody(rawBody []byte, fromManifest bool, secrets []s
 		if k == field {
 			continue
 		}
-		if dppsIsSensitiveJSONFieldName(k) || DppsIDContainsAnySecret(k, secrets) || dppsLooksLikeCredentialString(k) {
+		if dppsIsSensitiveJSONFieldName(k) || DppsIDContainsAnySecret(k, effectiveSecrets) || dppsLooksLikeCredentialString(k) {
 			delete(envelope, k)
 			continue
 		}
-		cleanedVal, scrubbed, verr := dppsSanitizeRawJSONPayload(val, "", false, secrets)
+		cleanedVal, scrubbed, verr := dppsSanitizeRawJSONPayload(val, "", false, effectiveSecrets)
 		if verr != nil {
 			complete = false
 			delete(envelope, k)
@@ -1743,6 +1830,29 @@ func dppsSanitizeOpenAIModelsBody(rawBody []byte, fromManifest bool, secrets []s
 		return nil, false, err
 	}
 	return rebuilt, complete, nil
+}
+
+func dppsItemScrubbedPublicField(rawItem json.RawMessage, secrets []string) bool {
+	decoded, err := dppsDecodeStrictJSONPayload(rawItem)
+	if err != nil {
+		return true
+	}
+	obj, ok := decoded.(map[string]any)
+	if !ok {
+		return true
+	}
+	for k, mv := range obj {
+		if !strings.EqualFold(k, "created") && !strings.EqualFold(k, "supported_reasoning_levels") {
+			continue
+		}
+		if dppsIsSensitiveJSONFieldName(k) || DppsIDContainsAnySecret(k, secrets) || dppsLooksLikeCredentialString(k) {
+			return true
+		}
+		if _, scrubbed := dppsSanitizeJSONValue(mv, "", false, secrets); scrubbed {
+			return true
+		}
+	}
+	return false
 }
 
 func dppsCollectCredentialSecrets(v any, underSecretKey, inHeaderMap bool, out []string, seen map[string]struct{}) []string {
@@ -1840,6 +1950,17 @@ func DppsIDContainsAnySecret(id string, secrets []string) bool {
 		return false
 	}
 	trimmedLow := strings.ToLower(strings.TrimSpace(id))
+	slugLow := ""
+	if _, after, ok := strings.Cut(trimmedLow, "/"); ok {
+		slugLow = after
+	}
+	lastSegLow := ""
+	if idx := strings.LastIndexByte(trimmedLow, '/'); idx >= 0 && idx+1 < len(trimmedLow) {
+		cand := trimmedLow[idx+1:]
+		if cand != slugLow {
+			lastSegLow = cand
+		}
+	}
 	low := strings.ToLower(id)
 	compact := strings.ToLower(strings.Join(strings.Fields(id), ""))
 	for _, sec := range secrets {
@@ -1848,7 +1969,8 @@ func DppsIDContainsAnySecret(id string, secrets []string) bool {
 			continue
 		}
 		if len(sec) < 4 {
-			if trimmedLow == strings.ToLower(sec) {
+			secLow := strings.ToLower(sec)
+			if trimmedLow == secLow || (slugLow != "" && slugLow == secLow) || (lastSegLow != "" && lastSegLow == secLow) {
 				return true
 			}
 			continue
@@ -2478,6 +2600,11 @@ func (s *GatewayService) DppsGroupEffectiveAuthSecrets(ctx context.Context, grou
 	return dppsCollectEffectiveAuthSecrets(ctx, s.accountRepo, groupID, platform)
 }
 
+// DppsHasAccountRepo reports whether the gateway service holds a non-nil account repository.
+func (s *GatewayService) DppsHasAccountRepo() bool {
+	return s != nil && s.accountRepo != nil
+}
+
 // DppsAllGroupEffectiveAuthSecrets collects all unique effective credential secrets
 // across every account in the group (including paused/disabled/unschedulable members
 // and resolved shadow owners).
@@ -2488,6 +2615,11 @@ func (s *GatewayService) DppsAllGroupEffectiveAuthSecrets(ctx context.Context, g
 	return dppsCollectAllGroupEffectiveAuthSecrets(ctx, s.accountRepo, groupID)
 }
 
+// DppsHasAccountRepo reports whether the OpenAI gateway service holds a non-nil account repository.
+func (s *OpenAIGatewayService) DppsHasAccountRepo() bool {
+	return s != nil && s.accountRepo != nil
+}
+
 // DppsGroupEffectiveAuthSecrets collects all unique effective credential secrets
 // across schedulable accounts (and resolved shadow owners) in the target scope.
 func (s *OpenAIGatewayService) DppsGroupEffectiveAuthSecrets(ctx context.Context, groupID *int64, platform string) ([]string, bool) {
@@ -2495,4 +2627,14 @@ func (s *OpenAIGatewayService) DppsGroupEffectiveAuthSecrets(ctx context.Context
 		return nil, true
 	}
 	return dppsCollectEffectiveAuthSecrets(ctx, s.accountRepo, groupID, platform)
+}
+
+// DppsAllGroupEffectiveAuthSecrets collects all unique effective credential secrets
+// across every account in the group (including paused/disabled/unschedulable members
+// and resolved shadow owners).
+func (s *OpenAIGatewayService) DppsAllGroupEffectiveAuthSecrets(ctx context.Context, groupID *int64) ([]string, bool) {
+	if s == nil {
+		return nil, true
+	}
+	return dppsCollectAllGroupEffectiveAuthSecrets(ctx, s.accountRepo, groupID)
 }
