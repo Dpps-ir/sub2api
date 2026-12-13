@@ -3679,7 +3679,13 @@ func TestDppsOpenAIModelsHTTP_PausedMemberVendorShortSecretAndSiblingCatalogSecr
 
 	t.Run("unpinned_paused_member_secret_scrubbed_in_mapping_and_live_manifest", func(t *testing.T) {
 		disabledSec := "disabled-member-opaque-val"
+		var return503 atomic.Bool
 		manifestSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if return503.Load() {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = w.Write([]byte(`{"error":"upstream outage"}`))
+				return
+			}
 			w.Header().Set("Content-Type", "application/json")
 			w.Header().Set("ETag", `"unpinned-paused-v1"`)
 			_, _ = w.Write([]byte(`{"models":[{"slug":"gpt-6.3-astra"},{"slug":"` + disabledSec + `"}]}`))
@@ -3724,6 +3730,7 @@ func TestDppsOpenAIModelsHTTP_PausedMemberVendorShortSecretAndSiblingCatalogSecr
 			},
 		}
 		grp := &service.Group{ID: 871, Platform: service.PlatformOpenAI}
+		dppsDeleteCacheEntryForTest(dppsLiveModelsKeyForGroup(grp))
 		og := service.NewOpenAIGatewayService(
 			repo,
 			nil, nil, nil, nil, nil, nil, &config.Config{RunMode: config.RunModeSimple}, nil, nil, nil, nil, nil,
@@ -3739,6 +3746,12 @@ func TestDppsOpenAIModelsHTTP_PausedMemberVendorShortSecretAndSiblingCatalogSecr
 		require.NotContains(t, recList.Body.String(), disabledSec)
 		require.Contains(t, recList.Body.String(), `"gpt-6.3-astra"`)
 
+		// Stripped observation must NEVER cache disabledSec in ent.models.
+		cachedAfterStrip, okAfterStrip := dppsPeekCacheEntryForTest(dppsLiveModelsKeyForGroup(grp))
+		if okAfterStrip {
+			require.NotContains(t, cachedAfterStrip, disabledSec)
+		}
+
 		recSecretRetrieve := requestModelForTest(h, grp, disabledSec, "")
 		require.Equal(t, http.StatusNotFound, recSecretRetrieve.Code, recSecretRetrieve.Body.String())
 		require.Contains(t, recSecretRetrieve.Body.String(), `"code":"model_not_found"`)
@@ -3747,6 +3760,81 @@ func TestDppsOpenAIModelsHTTP_PausedMemberVendorShortSecretAndSiblingCatalogSecr
 
 		recCleanRetrieve := requestModelForTest(h, grp, "gpt-6.3-astra", "")
 		require.Equal(t, http.StatusOK, recCleanRetrieve.Code, recCleanRetrieve.Body.String())
+
+		// 2. Remove disabled member, clear mapping secret, and switch upstream to HTTP 503 outage:
+		//    disabledSec must NOT resurrect from handler cache.
+		return503.Store(true)
+		activeCleanOnly := activeOAuth
+		activeCleanOnly.Credentials = map[string]any{
+			"access_token": "tok-active-871",
+			"model_mapping": map[string]any{
+				"gpt-6.3-astra": "gpt-6.3-astra",
+			},
+		}
+		repoOutage := dppsSplitSchedulableGroupRepo{
+			codexModelsFailoverAccountRepo: codexModelsFailoverAccountRepo{
+				accounts: []service.Account{activeCleanOnly},
+			},
+		}
+		ogOutage := service.NewOpenAIGatewayService(
+			repoOutage,
+			nil, nil, nil, nil, nil, nil, &config.Config{RunMode: config.RunModeSimple}, nil, nil, nil, nil, nil,
+			nil,
+			nil, nil, nil, nil, nil, nil, nil, nil,
+		)
+		gwOutage := service.NewGatewayService(repoOutage, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+		hOutage := &GatewayHandler{gatewayService: gwOutage, openAIGatewayService: ogOutage, maxAccountSwitches: 3}
+
+		recOutageList := requestModelForTest(hOutage, grp, "", "")
+		require.Equal(t, http.StatusOK, recOutageList.Code, recOutageList.Body.String())
+		require.Equal(t, "false", recOutageList.Header().Get("X-Models-Authoritative"))
+		require.NotContains(t, recOutageList.Body.String(), disabledSec)
+		require.Contains(t, recOutageList.Body.String(), `"gpt-6.3-astra"`)
+
+		recOutage404 := requestModelForTest(hOutage, grp, disabledSec, "")
+		require.Equal(t, http.StatusNotFound, recOutage404.Code)
+		require.Contains(t, recOutage404.Body.String(), `"code":"model_not_found"`)
+		require.NotContains(t, recOutage404.Body.String(), `"object":"model"`)
+
+		// 3. Clean live observation (no stripped secrets) still caches and serves X-Models-Authoritative: true.
+		cleanSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("ETag", `"unpinned-clean-v1"`)
+			_, _ = w.Write([]byte(`{"models":[{"slug":"gpt-6.3-astra"}]}`))
+		}))
+		defer cleanSrv.Close()
+		t.Setenv("SUB2API_TEST_CHATGPT_BASE_URL", cleanSrv.URL)
+
+		cleanOAuth := activeOAuth
+		cleanOAuth.ID = 873
+		cleanOAuth.Credentials = map[string]any{
+			"access_token": "tok-clean-873",
+			"model_mapping": map[string]any{
+				"gpt-6.3-astra": "gpt-6.3-astra",
+			},
+		}
+		repoClean := dppsSplitSchedulableGroupRepo{
+			codexModelsFailoverAccountRepo: codexModelsFailoverAccountRepo{
+				accounts: []service.Account{cleanOAuth},
+			},
+		}
+		grpClean := &service.Group{ID: 873, Platform: service.PlatformOpenAI}
+		dppsDeleteCacheEntryForTest(dppsLiveModelsKeyForGroup(grpClean))
+		ogClean := service.NewOpenAIGatewayService(
+			repoClean,
+			nil, nil, nil, nil, nil, nil, &config.Config{RunMode: config.RunModeSimple}, nil, nil, nil, nil, nil,
+			nil,
+			nil, nil, nil, nil, nil, nil, nil, nil,
+		)
+		gwClean := service.NewGatewayService(repoClean, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+		hClean := &GatewayHandler{gatewayService: gwClean, openAIGatewayService: ogClean, maxAccountSwitches: 3}
+
+		recCleanLive := requestModelForTest(hClean, grpClean, "", "")
+		require.Equal(t, http.StatusOK, recCleanLive.Code, recCleanLive.Body.String())
+		require.Equal(t, "true", recCleanLive.Header().Get("X-Models-Authoritative"))
+		cachedClean, okClean := dppsPeekCacheEntryForTest(dppsLiveModelsKeyForGroup(grpClean))
+		require.True(t, okClean)
+		require.Equal(t, []string{"gpt-6.3-astra"}, cachedClean)
 	})
 
 	t.Run("pinned_and_unpinned_vendor_qualified_short_secret_k9x", func(t *testing.T) {
@@ -3874,5 +3962,55 @@ func TestDppsOpenAIModelsHTTP_PausedMemberVendorShortSecretAndSiblingCatalogSecr
 		}
 		recOAuth404 := requestModelForTest(hOAuth, pinGrpOAuth, "man-item-tok-beta", "")
 		require.Equal(t, http.StatusNotFound, recOAuth404.Code)
+
+		// 3. Duplicate-key envelope metadata and duplicate-key model entries must still strip sibling IDs
+		//    and mark X-Models-Authoritative: false cold and cached, while over-depth >64 fails closed (502).
+		dupAcc := newPinnedCodexAccount(879, service.StatusActive, true, false)
+		dupUp := &codexModelsPinnedHTTPUpstream{
+			bodies: map[int64]string{
+				dupAcc.ID: `{"object":"list","meta":{"note":"a","note":"b","access_token":"dup-env-http-tok"},"data":[{"id":"gpt-6.3-astra"},{"id":"gpt-6.3-dupentry","nested":{"k":"1","k":"2"},"access_token":"dup-entry-tok-1","access_token":"dup-entry-tok-2"},{"id":"dup-env-http-tok"},{"id":"dup-entry-tok-1"},{"id":"dup-entry-tok-2"}]}`,
+			},
+		}
+		ogDup := dppsNewCustomPinnedOpenAISvc([]service.Account{dupAcc}, dupUp)
+		hDup := &GatewayHandler{openAIGatewayService: ogDup, maxAccountSwitches: 3}
+		pinGrpDup := &service.Group{
+			ID:       879,
+			Platform: service.PlatformOpenAI,
+			CodexModelsManifestConfig: service.GroupCodexModelsManifestConfig{
+				Enabled:    true,
+				AccountIDs: []int64{dupAcc.ID},
+			},
+		}
+		for pass := 0; pass < 2; pass++ {
+			rec := requestModelForTest(hDup, pinGrpDup, "", "")
+			require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+			require.Equal(t, "false", rec.Header().Get("X-Models-Authoritative"))
+			for _, bad := range []string{"meta", "access_token", "dup-env-http-tok", "gpt-6.3-dupentry", "dup-entry-tok-1", "dup-entry-tok-2"} {
+				require.NotContains(t, rec.Body.String(), bad)
+			}
+			require.Contains(t, rec.Body.String(), `"gpt-6.3-astra"`)
+		}
+
+		// Over-depth >64 entry rejects before caching/projecting (502 Bad Gateway).
+		deepObj := strings.Repeat(`{"a":`, 65) + `{"access_token":"deep-http-tok"}` + strings.Repeat(`}`, 65)
+		deepAcc := newPinnedCodexAccount(880, service.StatusActive, true, false)
+		deepUp := &codexModelsPinnedHTTPUpstream{
+			bodies: map[int64]string{
+				deepAcc.ID: `{"object":"list","data":[{"id":"gpt-6.3-astra","deep":` + deepObj + `}]}`,
+			},
+		}
+		ogDeep := dppsNewCustomPinnedOpenAISvc([]service.Account{deepAcc}, deepUp)
+		hDeep := &GatewayHandler{openAIGatewayService: ogDeep, maxAccountSwitches: 3}
+		pinGrpDeep := &service.Group{
+			ID:       880,
+			Platform: service.PlatformOpenAI,
+			CodexModelsManifestConfig: service.GroupCodexModelsManifestConfig{
+				Enabled:    true,
+				AccountIDs: []int64{deepAcc.ID},
+			},
+		}
+		recDeep := requestModelForTest(hDeep, pinGrpDeep, "", "")
+		require.Equal(t, http.StatusBadGateway, recDeep.Code, recDeep.Body.String())
+		require.NotContains(t, recDeep.Body.String(), "deep-http-tok")
 	})
 }

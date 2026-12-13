@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -1050,4 +1051,43 @@ func TestDppsSanitizeOpenAIModelsBody_SiblingAccessTokenStrippedAndAuthorityClea
 		require.NotContains(t, string(sanitizedManifest), bad)
 	}
 	require.Contains(t, string(sanitizedManifest), `"gpt-6.3-astra"`)
+
+	// 3. Duplicate-key envelope metadata and duplicate-key model entries still collect EVERY
+	//    sensitive token into effectiveSecrets, strip matching sibling IDs, and reject over-depth >64.
+	rawDupEnv := []byte(`{` +
+		`"object":"list",` +
+		`"meta":{"note":"a","note":"b","access_token":"dup-env-sib-tok"},` +
+		`"data":[{"id":"gpt-6.3-astra"},{"id":"dup-env-sib-tok"}]}`)
+	sanDupEnv, compDupEnv, errDupEnv := dppsSanitizeOpenAIModelsBody(rawDupEnv, false, nil)
+	require.NoError(t, errDupEnv)
+	require.False(t, compDupEnv)
+	for _, bad := range []string{"meta", "access_token", "dup-env-sib-tok"} {
+		require.NotContains(t, string(sanDupEnv), bad)
+	}
+	require.Contains(t, string(sanDupEnv), `"gpt-6.3-astra"`)
+
+	rawDupItem := []byte(`{` +
+		`"object":"list",` +
+		`"data":[` +
+		`{"id":"gpt-6.3-astra"},` +
+		`{"id":"gpt-6.3-dupitem","nested":{"note":"a","note":"b"},"access_token":"dup-item-sib-1","access_token":"dup-item-sib-2"},` +
+		`{"id":"dup-item-sib-1"},` +
+		`{"id":"dup-item-sib-2"}` +
+		`]}`)
+	sanDupItem, compDupItem, errDupItem := dppsSanitizeOpenAIModelsBody(rawDupItem, false, nil)
+	require.NoError(t, errDupItem)
+	require.False(t, compDupItem)
+	for _, bad := range []string{"gpt-6.3-dupitem", "access_token", "dup-item-sib-1", "dup-item-sib-2"} {
+		require.NotContains(t, string(sanDupItem), bad)
+	}
+	require.Contains(t, string(sanDupItem), `"gpt-6.3-astra"`)
+
+	// Over-depth (>64) envelope or entry must fail closed with an error before caching/projecting.
+	deepObj := strings.Repeat(`{"a":`, 65) + `{"access_token":"deep-secret-tok"}` + strings.Repeat(`}`, 65)
+	_, _, errDeepEnv := dppsSanitizeOpenAIModelsBody([]byte(`{"object":"list","meta":`+deepObj+`,"data":[{"id":"gpt-6.3-astra"}]}`), false, nil)
+	require.Error(t, errDeepEnv)
+	_, _, errDeepItem := dppsSanitizeOpenAIModelsBody([]byte(`{"object":"list","data":[{"id":"gpt-6.3-astra","deep":`+deepObj+`}]}`), false, nil)
+	require.Error(t, errDeepItem)
+	_, _, errTrailingItem := dppsSanitizeOpenAIModelsBody([]byte(`{"object":"list","data":[{"id":"gpt-6.3-astra"} trailing]}`), false, nil)
+	require.Error(t, errTrailingItem)
 }

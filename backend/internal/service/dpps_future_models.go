@@ -1627,6 +1627,42 @@ func dppsSanitizeRawJSONPayload(raw json.RawMessage, idField string, isRootItem 
 	return json.RawMessage(rebuilt), scrubbed, nil
 }
 
+func dppsAppendSensitiveStringSecret(tv string, underSensitive, inHeaderMap bool, out []string, seen map[string]struct{}) []string {
+	if inHeaderMap {
+		return dppsExtractHeaderSecretValues(out, seen, tv)
+	}
+	if underSensitive {
+		out = dppsAppendUniqueSecret(out, seen, tv)
+		trimmed := strings.TrimSpace(tv)
+		low := strings.ToLower(trimmed)
+		switch {
+		case strings.HasPrefix(low, "bearer "):
+			out = dppsAppendUniqueSecret(out, seen, strings.TrimSpace(trimmed[7:]))
+		case strings.HasPrefix(low, "basic "):
+			tok := strings.TrimSpace(trimmed[6:])
+			out = dppsAppendUniqueSecret(out, seen, tok)
+			if dec, err := base64.StdEncoding.DecodeString(tok); err == nil {
+				if user, pass, ok := strings.Cut(string(dec), ":"); ok {
+					out = dppsAppendUniqueSecret(out, seen, user)
+					out = dppsAppendUniqueSecret(out, seen, pass)
+				}
+			}
+		}
+	}
+	return out
+}
+
+func dppsAppendSensitiveNumberSecret(rawNum string, underSensitive bool, out []string, seen map[string]struct{}) []string {
+	if !underSensitive {
+		return out
+	}
+	cands, _ := dppsCanonicalJSONNumberStrings(rawNum)
+	for _, cand := range cands {
+		out = dppsAppendUniqueSecret(out, seen, cand)
+	}
+	return out
+}
+
 func dppsCollectBodySensitiveValues(v any, underSensitive, inHeaderMap bool, out []string, seen map[string]struct{}) []string {
 	switch tv := v.(type) {
 	case map[string]any:
@@ -1648,39 +1684,103 @@ func dppsCollectBodySensitiveValues(v any, underSensitive, inHeaderMap bool, out
 		}
 		return out
 	case string:
-		if inHeaderMap {
-			return dppsExtractHeaderSecretValues(out, seen, tv)
-		}
-		if underSensitive {
-			out = dppsAppendUniqueSecret(out, seen, tv)
-			trimmed := strings.TrimSpace(tv)
-			low := strings.ToLower(trimmed)
-			switch {
-			case strings.HasPrefix(low, "bearer "):
-				out = dppsAppendUniqueSecret(out, seen, strings.TrimSpace(trimmed[7:]))
-			case strings.HasPrefix(low, "basic "):
-				tok := strings.TrimSpace(trimmed[6:])
-				out = dppsAppendUniqueSecret(out, seen, tok)
-				if dec, err := base64.StdEncoding.DecodeString(tok); err == nil {
-					if user, pass, ok := strings.Cut(string(dec), ":"); ok {
-						out = dppsAppendUniqueSecret(out, seen, user)
-						out = dppsAppendUniqueSecret(out, seen, pass)
-					}
-				}
-			}
-		}
-		return out
+		return dppsAppendSensitiveStringSecret(tv, underSensitive, inHeaderMap, out, seen)
 	case json.Number:
-		if underSensitive {
-			cands, _ := dppsCanonicalJSONNumberStrings(tv.String())
-			for _, cand := range cands {
-				out = dppsAppendUniqueSecret(out, seen, cand)
-			}
-		}
-		return out
+		return dppsAppendSensitiveNumberSecret(tv.String(), underSensitive, out, seen)
 	default:
 		return out
 	}
+}
+
+func dppsCollectJSONStreamValue(dec *json.Decoder, firstTok json.Token, depth int, underSensitive, inHeaderMap bool, out []string, seen map[string]struct{}) ([]string, error) {
+	const maxDepth = 64
+	switch tv := firstTok.(type) {
+	case json.Delim:
+		if depth >= maxDepth {
+			return out, errors.New("JSON nesting depth exceeds limit")
+		}
+		switch tv {
+		case '{':
+			for dec.More() {
+				kt, err := dec.Token()
+				if err != nil {
+					return out, err
+				}
+				k, ok := kt.(string)
+				if !ok {
+					return out, errors.New("expected string JSON key")
+				}
+				vt, err := dec.Token()
+				if err != nil {
+					return out, err
+				}
+				lk := strings.ToLower(strings.TrimSpace(k))
+				childHdr := inHeaderMap || strings.Contains(lk, "header")
+				childSens := underSensitive || dppsIsSensitiveJSONFieldName(k)
+				if _, isDelim := vt.(json.Delim); !isDelim && inHeaderMap && dppsIsStandardNonSecretHeader(k) {
+					continue
+				}
+				out, err = dppsCollectJSONStreamValue(dec, vt, depth+1, childSens, childHdr, out, seen)
+				if err != nil {
+					return out, err
+				}
+			}
+			end, err := dec.Token()
+			if err != nil {
+				return out, err
+			}
+			if ed, ok := end.(json.Delim); !ok || ed != '}' {
+				return out, errors.New("expected closing JSON brace")
+			}
+			return out, nil
+		case '[':
+			for dec.More() {
+				et, err := dec.Token()
+				if err != nil {
+					return out, err
+				}
+				out, err = dppsCollectJSONStreamValue(dec, et, depth+1, underSensitive, inHeaderMap, out, seen)
+				if err != nil {
+					return out, err
+				}
+			}
+			end, err := dec.Token()
+			if err != nil {
+				return out, err
+			}
+			if ed, ok := end.(json.Delim); !ok || ed != ']' {
+				return out, errors.New("expected closing JSON bracket")
+			}
+			return out, nil
+		default:
+			return out, errors.New("unexpected JSON delimiter")
+		}
+	case string:
+		return dppsAppendSensitiveStringSecret(tv, underSensitive, inHeaderMap, out, seen), nil
+	case json.Number:
+		return dppsAppendSensitiveNumberSecret(tv.String(), underSensitive, out, seen), nil
+	case bool, nil:
+		return out, nil
+	default:
+		return out, nil
+	}
+}
+
+func dppsCollectRawJSONSensitiveValues(raw json.RawMessage, underSensitive, inHeaderMap bool, out []string, seen map[string]struct{}) ([]string, error) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	tok, err := dec.Token()
+	if err != nil {
+		return out, err
+	}
+	out, err = dppsCollectJSONStreamValue(dec, tok, 0, underSensitive, inHeaderMap, out, seen)
+	if err != nil {
+		return out, err
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return out, errors.New("unexpected trailing JSON token")
+	}
+	return out, nil
 }
 
 func dppsSanitizeOpenAIModelsBody(rawBody []byte, fromManifest bool, secrets []string) ([]byte, bool, error) {
@@ -1753,20 +1853,24 @@ func dppsSanitizeOpenAIModelsBody(rawBody []byte, fromManifest bool, secrets []s
 		if k == field {
 			continue
 		}
-		if parsedVal, perr := dppsDecodeStrictJSONPayload(val); perr == nil {
-			lk := strings.ToLower(strings.TrimSpace(k))
-			effectiveSecrets = dppsCollectBodySensitiveValues(
-				parsedVal,
-				dppsIsSensitiveJSONFieldName(k),
-				strings.Contains(lk, "header"),
-				effectiveSecrets,
-				seenSecrets,
-			)
+		lk := strings.ToLower(strings.TrimSpace(k))
+		var perr error
+		effectiveSecrets, perr = dppsCollectRawJSONSensitiveValues(
+			val,
+			dppsIsSensitiveJSONFieldName(k),
+			strings.Contains(lk, "header"),
+			effectiveSecrets,
+			seenSecrets,
+		)
+		if perr != nil {
+			return nil, false, perr
 		}
 	}
 	for _, rawItem := range entries {
-		if parsedItem, perr := dppsDecodeStrictJSONPayload(rawItem); perr == nil {
-			effectiveSecrets = dppsCollectBodySensitiveValues(parsedItem, false, false, effectiveSecrets, seenSecrets)
+		var perr error
+		effectiveSecrets, perr = dppsCollectRawJSONSensitiveValues(rawItem, false, false, effectiveSecrets, seenSecrets)
+		if perr != nil {
+			return nil, false, perr
 		}
 	}
 	complete := fieldCount == 1

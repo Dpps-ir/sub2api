@@ -624,6 +624,21 @@ func (h *GatewayHandler) dppsObserveLiveOpenAIModelsWithMode(ctx context.Context
 		}
 	}()
 	liveIDs, attempted, outcome, provs, err := h.dppsLiveCodexManifestSlugsWithProvenance(ctx, group, forceLive)
+	if len(liveIDs) > 0 {
+		gid := group.ID
+		secrets, secComplete := h.dppsCollectGroupSecrets(ctx, &gid, service.PlatformOpenAI)
+		if !secComplete {
+			liveIDs = nil
+			outcome = dppsLiveManifestIndeterminate
+			err = errors.New("account credential verification failed for live OpenAI models")
+		} else {
+			filtered, stripped := dppsFilterModelIDsWithSecrets(liveIDs, secrets)
+			liveIDs = filtered
+			if stripped && outcome == dppsLiveManifestAuthoritative {
+				outcome = dppsLiveManifestPartial
+			}
+		}
+	}
 	switch outcome {
 	case dppsLiveManifestAuthoritative:
 		if err != nil {
