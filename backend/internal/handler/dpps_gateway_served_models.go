@@ -7,7 +7,6 @@ import (
 	"errors"
 	"io"
 	"net/http"
-	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -21,11 +20,6 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/xai"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
-)
-
-var (
-	dppsServedModelSlugRE       = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,127}$`)
-	dppsServedCredentialShapeRE = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])(?:(?:bearer|basic|token|apikey|api_key|api-key)\s+[a-z0-9._~+/=-]{4,}|(?:bearer|basic|token|apikey|secret)\s*(?::|=)\s*\S+|(?:x-?api-?key|x-?auth-?token|x-?access-?token|api[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|id[_-]?token|session[_-]?token|client[_-]?secret|secret[_-]?key|private[_-]?key|password|passwd|cookie|set-cookie|authorization|proxy-authorization)\s*(?::|=|\s+)\s*\S+|(?:sk-[a-z0-9_-]{8,}|sk_(?:live|test)_[a-z0-9_-]{8,}|nsin_[a-z0-9_-]{8,}|github_pat_[a-z0-9_]{8,}|gh[pousr]_[a-z0-9]{8,}|glpat-[a-z0-9_-]{8,}|xai-[a-z0-9_-]{8,}|xox[baprs]-[a-z0-9-]{8,}|akia[0-9a-z]{12,}|aiza[0-9a-z_-]{16,}|eyj[a-z0-9_-]{8,}\.[a-z0-9_-]{8,}\.[a-z0-9_-]{6,}))`)
 )
 
 func dppsDecodeStrictJSONFields(body []byte, watched []string) (map[string]json.RawMessage, bool, error) {
@@ -87,11 +81,11 @@ func dppsDecodeStrictJSONFields(body []byte, watched []string) (map[string]json.
 }
 
 func dppsLooksLikeCredentialSlug(s string) bool {
-	return dppsServedCredentialShapeRE.MatchString(strings.TrimSpace(s))
+	return !service.DppsIsSafeModelID(s)
 }
 
 func dppsIsValidServedSlug(s string) bool {
-	return dppsServedModelSlugRE.MatchString(s) && !dppsLooksLikeCredentialSlug(s)
+	return service.DppsIsSafeModelID(s)
 }
 
 func dppsFilterNonCredentialIDs(ids []string) []string {
@@ -100,7 +94,7 @@ func dppsFilterNonCredentialIDs(ids []string) []string {
 	}
 	out := make([]string, 0, len(ids))
 	for _, id := range ids {
-		if dppsLooksLikeCredentialSlug(id) {
+		if !service.DppsIsSafeModelID(id) {
 			continue
 		}
 		out = append(out, id)
@@ -264,13 +258,14 @@ func (h *GatewayHandler) dppsLiveCodexManifestSlugsWithMode(ctx context.Context,
 	retryableFailures := 0
 	indeterminateFailures := 0
 	anyCached := false
+	anyPartial := false
 	var unionSlugs []string
 	for _, account := range oauthAccounts {
 		if oauthFailed >= maxSwitches {
 			break
 		}
 		oauthTried++
-		manifest, liveManifest, ferr := h.openAIGatewayService.DppsFetchCodexModelsManifestWithMode(ctx, account, "", "", forceLive)
+		manifest, liveManifest, manifestComplete, ferr := h.openAIGatewayService.DppsFetchCodexModelsManifestWithCompleteness(ctx, account, "", "", forceLive)
 		if ferr != nil {
 			if errors.Is(ferr, context.Canceled) || errors.Is(ferr, context.DeadlineExceeded) {
 				return nil, true, dppsLiveManifestIndeterminate, ferr
@@ -307,7 +302,7 @@ func (h *GatewayHandler) dppsLiveCodexManifestSlugsWithMode(ctx context.Context,
 		}
 		slugs := make([]string, 0, len(rawItems))
 		malformedSlug := false
-		accSecrets := service.DppsAccountCredentialSecrets(account)
+		accSecrets := service.DppsEffectiveAuthSecrets(account, nil, "", nil)
 		for _, rawItem := range rawItems {
 			itFields, itDup, ierr := dppsDecodeStrictJSONFields(rawItem, []string{"slug"})
 			var rawSlug *string
@@ -321,17 +316,20 @@ func (h *GatewayHandler) dppsLiveCodexManifestSlugsWithMode(ctx context.Context,
 				break
 			}
 			s := strings.TrimSpace(*rawSlug)
-			if !dppsIsValidServedSlug(s) || service.DppsIDContainsAnySecret(s, accSecrets) {
+			if s != *rawSlug || !dppsIsValidServedSlug(s) || service.DppsIDContainsAnySecret(s, accSecrets) {
 				malformedSlug = true
 				break
 			}
 			slugs = append(slugs, s)
 		}
-		if malformedSlug {
+		if malformedSlug || (!manifestComplete && len(slugs) == 0) {
 			oauthFailed++
 			indeterminateFailures++
 			lastErr = errors.New("malformed codex models manifest response: invalid slug")
 			continue
+		}
+		if !manifestComplete {
+			anyPartial = true
 		}
 		oauthSucceeded++
 		if !liveManifest {
@@ -342,7 +340,7 @@ func (h *GatewayHandler) dppsLiveCodexManifestSlugsWithMode(ctx context.Context,
 	exhausted := !truncated && oauthTried == len(oauthAccounts)
 	if oauthSucceeded > 0 {
 		merged := dppsUniqueSortedIDs(unionSlugs)
-		if !exhausted || oauthFailed > 0 {
+		if !exhausted || oauthFailed > 0 || anyPartial {
 			return merged, true, dppsLiveManifestPartial, nil
 		}
 		if anyCached {
@@ -815,7 +813,7 @@ func dppsDecodePinnedProjectedItem(raw []byte) (dppsProjectedModelItem, bool, bo
 		return dppsProjectedModelItem{}, idKeyCount > 1, false
 	}
 	id := strings.TrimSpace(rawID)
-	if !dppsIsValidServedSlug(id) {
+	if id != rawID || !dppsIsValidServedSlug(id) {
 		return dppsProjectedModelItem{}, idKeyCount > 1, false
 	}
 	return dppsProjectedModelItem{
@@ -876,7 +874,7 @@ func dppsUniqueSortedIDs(ids []string) []string {
 	out := make([]string, 0, len(ids))
 	for _, raw := range ids {
 		id := strings.TrimSpace(raw)
-		if id == "" || dppsLooksLikeCredentialSlug(id) {
+		if id == "" || id != raw || !dppsIsValidServedSlug(id) {
 			continue
 		}
 		if _, ok := seen[id]; ok {

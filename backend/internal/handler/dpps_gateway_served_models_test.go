@@ -1618,4 +1618,357 @@ func TestDppsPinnedOpenAIModelsHTTP_AmbiguousCaseFoldedKeysAndNilService(t *test
 		_, evErrA := hAB.DppsServedModelIDs(context.Background(), grpA)
 		require.Error(t, evErrA)
 	})
+
+	t.Run("delegated_shadow_oauth_and_header_secrets_never_cached_or_exposed", func(t *testing.T) {
+		opaqueParentTok := "OpaqueDelegatedToken7711"
+		opaqueAcctHeader := "acct-delegated-8822"
+		var capturedAuth, capturedAcctID atomic.Value
+		oauthSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			capturedAuth.Store(r.Header.Get("Authorization"))
+			capturedAcctID.Store(r.Header.Get("ChatGPT-Account-ID"))
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(w, `{"models":[{"slug":"gpt-6.3-safe"},{"slug":%q},{"slug":%q}]}`, opaqueParentTok, opaqueAcctHeader)
+		}))
+		defer oauthSrv.Close()
+		t.Setenv("SUB2API_TEST_CHATGPT_BASE_URL", oauthSrv.URL)
+
+		parentID := int64(730)
+		parentSeat := newPinnedCodexAccount(parentID, service.StatusActive, true, false)
+		parentSeat.Type = service.AccountTypeOAuth
+		parentSeat.Credentials = map[string]any{
+			"access_token":       opaqueParentTok,
+			"chatgpt_account_id": opaqueAcctHeader,
+		}
+		shadowSeat := newPinnedCodexAccount(731, service.StatusActive, true, false)
+		shadowSeat.Type = service.AccountTypeOAuth
+		shadowSeat.ParentAccountID = &parentID
+		shadowSeat.Credentials = map[string]any{}
+		require.True(t, shadowSeat.IsShadow())
+
+		repo := &dppsDelegatedTestRepo{
+			codexModelsFailoverAccountRepo: codexModelsFailoverAccountRepo{accounts: []service.Account{shadowSeat}},
+			byID: map[int64]service.Account{
+				parentID:      parentSeat,
+				shadowSeat.ID: shadowSeat,
+			},
+		}
+		og := service.NewOpenAIGatewayService(repo, nil, nil, nil, nil, nil, nil, &config.Config{RunMode: config.RunModeSimple}, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+		gwRepo := &gatewayModelsAccountRepoStub{byGroup: map[int64][]service.Account{731: {shadowSeat}}}
+		h := &GatewayHandler{
+			gatewayService:       service.NewGatewayService(gwRepo, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil),
+			openAIGatewayService: og,
+			maxAccountSwitches:   3,
+		}
+		grp := &service.Group{ID: 731, Platform: service.PlatformOpenAI}
+		t.Cleanup(func() {
+			dppsDeleteCacheEntryForTest(dppsLiveModelsKeyForGroup(grp))
+		})
+
+		// Cold and warm DppsFetchCodexModelsManifestWithCompleteness must sanitize before caching and mark incomplete.
+		for _, forceLive := range []bool{true, false} {
+			resp, _, complete, err := og.DppsFetchCodexModelsManifestWithCompleteness(context.Background(), &shadowSeat, "", "", forceLive)
+			require.NoError(t, err)
+			require.False(t, complete)
+			require.Contains(t, string(resp.Body), "gpt-6.3-safe")
+			require.NotContains(t, string(resp.Body), opaqueParentTok)
+			require.NotContains(t, string(resp.Body), opaqueAcctHeader)
+		}
+		require.Equal(t, "Bearer "+opaqueParentTok, capturedAuth.Load())
+		require.Equal(t, opaqueAcctHeader, capturedAcctID.Load())
+
+		// Clear live-models handler cache so HTTP /v1/models exercises cold then warm service reads.
+		dppsDeleteCacheEntryForTest(dppsLiveModelsKeyForGroup(grp))
+		for i := 0; i < 2; i++ {
+			w := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(w)
+			c.Request = httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+			c.Set(string(middleware2.ContextKeyAPIKey), &service.APIKey{GroupID: &grp.ID, Group: grp})
+			h.Models(c)
+			require.Equal(t, http.StatusOK, w.Code)
+			require.Equal(t, "false", w.Header().Get("X-Models-Authoritative"))
+			require.Contains(t, w.Body.String(), "gpt-6.3-safe")
+			require.NotContains(t, w.Body.String(), opaqueParentTok)
+			require.NotContains(t, w.Body.String(), opaqueAcctHeader)
+		}
+
+		// DppsServedModelIDs must fail closed (partial/non-authoritative manifest).
+		_, evErr := h.DppsServedModelIDs(context.Background(), grp)
+		require.Error(t, evErr)
+	})
+
+	t.Run("overlapping_same_account_pinned_refreshes_and_304_preserve_exact_completeness", func(t *testing.T) {
+		sameKey := "aaaa-same-test-1111"
+		sameSeat := newPinnedCodexAccount(740, service.StatusActive, true, false)
+		sameSeat.Credentials = map[string]any{"api_key": sameKey, "base_url": "https://same-acct.example/v1"}
+		upstream := &dppsScriptedUpstream{}
+		og := service.NewOpenAIGatewayService(
+			codexModelsFailoverAccountRepo{accounts: []service.Account{sameSeat}},
+			nil, nil, nil, nil, nil, nil, &config.Config{RunMode: config.RunModeSimple}, nil, nil, nil, nil, nil,
+			upstream,
+			nil, nil, nil, nil, nil, nil, nil, nil,
+		)
+		grp := &service.Group{
+			ID:       740,
+			Platform: service.PlatformOpenAI,
+			CodexModelsManifestConfig: service.GroupCodexModelsManifestConfig{
+				Enabled:    true,
+				AccountIDs: []int64{740},
+			},
+		}
+
+		cleanBody := `{"object":"list","data":[{"id":"gpt-6.3-same"}]}`
+		dirtyBody := fmt.Sprintf(`{"object":"list","data":[{"id":"gpt-6.3-same"},{"id":%q}]}`, sameKey)
+		// Prime once so call 1 sends "up-clean", call 2 overlaps and sends "up-dirty", both projecting identically.
+		started1, started2 := make(chan struct{}), make(chan struct{})
+		release1, release2 := make(chan struct{}), make(chan struct{})
+		hdrETag := func(v string) http.Header {
+			h := make(http.Header)
+			h.Set("ETag", v)
+			return h
+		}
+		var seq atomic.Int32
+		upstream.fn = func(req *http.Request) (*http.Response, error) {
+			n := seq.Add(1)
+			switch n {
+			case 1:
+				close(started1)
+				<-release1
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Status:     "200 OK",
+					Header:     hdrETag(`"up-clean"`),
+					Body:       io.NopCloser(strings.NewReader(cleanBody)),
+				}, nil
+			case 2:
+				close(started2)
+				<-release2
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Status:     "200 OK",
+					Header:     hdrETag(`"up-dirty"`),
+					Body:       io.NopCloser(strings.NewReader(dirtyBody)),
+				}, nil
+			case 3:
+				require.Equal(t, `"up-dirty"`, req.Header.Get("If-None-Match"))
+				return &http.Response{StatusCode: http.StatusNotModified, Status: "304 Not Modified", Header: make(http.Header), Body: http.NoBody}, nil
+			case 4:
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Status:     "200 OK",
+					Header:     hdrETag(`"up-clean-2"`),
+					Body:       io.NopCloser(strings.NewReader(cleanBody)),
+				}, nil
+			default:
+				require.Equal(t, `"up-clean-2"`, req.Header.Get("If-None-Match"))
+				return &http.Response{StatusCode: http.StatusNotModified, Status: "304 Not Modified", Header: make(http.Header), Body: http.NoBody}, nil
+			}
+		}
+
+		type resOut struct {
+			auth bool
+			err  error
+			body string
+		}
+		ch1 := make(chan resOut, 1)
+		go func() {
+			r, _, a, err := og.DppsFetchPinnedOpenAIModelsListLive(context.Background(), grp, 3)
+			b := ""
+			if r != nil {
+				b = string(r.Body)
+			}
+			ch1 <- resOut{a, err, b}
+		}()
+		<-started1
+		ch2 := make(chan resOut, 1)
+		go func() {
+			r, _, a, err := og.DppsFetchPinnedOpenAIModelsListLive(context.Background(), grp, 3)
+			b := ""
+			if r != nil {
+				b = string(r.Body)
+			}
+			ch2 <- resOut{a, err, b}
+		}()
+		<-started2
+		// Complete clean call 1 first, then dirty call 2 while clean body is already cached with equal normalized ETag.
+		close(release1)
+		out1 := <-ch1
+		require.NoError(t, out1.err)
+		require.True(t, out1.auth)
+
+		close(release2)
+		out2 := <-ch2
+		require.NoError(t, out2.err)
+		require.False(t, out2.auth)
+		require.NotContains(t, out2.body, sameKey)
+
+		// Validated 304 for dirty cached entry must keep authoritative=false.
+		r3, _, auth3, err3 := og.DppsFetchPinnedOpenAIModelsListLive(context.Background(), grp, 3)
+		require.NoError(t, err3)
+		require.False(t, auth3)
+		require.NotContains(t, string(r3.Body), sameKey)
+
+		// Refresh to clean, then validated 304 must preserve authoritative=true.
+		r4, _, auth4, err4 := og.DppsFetchPinnedOpenAIModelsListLive(context.Background(), grp, 3)
+		require.NoError(t, err4)
+		require.True(t, auth4)
+		require.Contains(t, string(r4.Body), "gpt-6.3-same")
+
+		r5, _, auth5, err5 := og.DppsFetchPinnedOpenAIModelsListLive(context.Background(), grp, 3)
+		require.NoError(t, err5)
+		require.True(t, auth5)
+		require.Contains(t, string(r5.Body), "gpt-6.3-same")
+
+		// API-key manifest conversion (convertedFromOpenAIModelList == true) strips unsafe URL slug pre-cache.
+		convKey := "bbbb-conv-test-2222"
+		convSeat := newPinnedCodexAccount(741, service.StatusActive, true, false)
+		convSeat.Credentials = map[string]any{"api_key": convKey, "base_url": "https://conv.example/v1"}
+		convUp := &codexModelsPinnedHTTPUpstream{
+			bodies: map[int64]string{
+				741: fmt.Sprintf(`{"object":"list","data":[{"id":"gpt-6.3-ok"},{"id":" gpt-6.3-pad "},{"id":"https://evil.example/v1/model"},{"id":%q}]}`, convKey),
+			},
+		}
+		convOG := service.NewOpenAIGatewayService(
+			codexModelsFailoverAccountRepo{accounts: []service.Account{convSeat}},
+			nil, nil, nil, nil, nil, nil, &config.Config{RunMode: config.RunModeSimple}, nil, nil, nil, nil, nil,
+			convUp,
+			nil, nil, nil, nil, nil, nil, nil, nil,
+		)
+		convResp, _, convComplete, convErr := convOG.DppsFetchCodexModelsManifestWithCompleteness(context.Background(), &convSeat, "", "", true)
+		require.NoError(t, convErr)
+		require.False(t, convComplete)
+		require.Contains(t, string(convResp.Body), "gpt-6.3-ok")
+		require.NotContains(t, string(convResp.Body), "gpt-6.3-pad")
+		require.NotContains(t, string(convResp.Body), "evil.example")
+		require.NotContains(t, string(convResp.Body), convKey)
+	})
+
+	t.Run("url_whitespace_and_g17_seat_slugs_rejected_while_vendor_and_codex_allowed", func(t *testing.T) {
+		badSlugs := []string{
+			"https://evil.example/v1/model",
+			"http://host/foo",
+			"alice:pass@host",
+			" gpt-6.3-pad ",
+			"gpt-6.3\u00a0nb",
+			"gpt-seat-6.3",
+			"seat",
+		}
+		goodSlugs := []string{"openai/gpt-6.3-astra", "gpt-5.3-codex"}
+
+		for _, s := range badSlugs {
+			require.False(t, service.DppsIsSafeModelID(s), "expected DppsIsSafeModelID(%q) false", s)
+			require.False(t, dppsIsValidServedSlug(s), "expected dppsIsValidServedSlug(%q) false", s)
+		}
+		for _, s := range goodSlugs {
+			require.True(t, service.DppsIsSafeModelID(s), "expected DppsIsSafeModelID(%q) true", s)
+			require.True(t, dppsIsValidServedSlug(s), "expected dppsIsValidServedSlug(%q) true", s)
+		}
+		filtered := dppsFilterNonCredentialIDs(append(append([]string(nil), goodSlugs...), badSlugs...))
+		require.Equal(t, goodSlugs, filtered)
+
+		// Unpinned OAuth manifest containing good + bad slugs marks non-authoritative and drops all bad slugs.
+		oauthBody := `{"models":[{"slug":"openai/gpt-6.3-astra"},{"slug":"gpt-5.3-codex"},{"slug":"https://evil.example/v1/model"},{"slug":"http://host/foo"},{"slug":"alice:pass@host"},{"slug":" gpt-6.3-pad "},{"slug":"gpt-6.3\u00a0nb"},{"slug":"gpt-seat-6.3"},{"slug":"seat"}]}`
+		oauthSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(oauthBody))
+		}))
+		defer oauthSrv.Close()
+		t.Setenv("SUB2API_TEST_CHATGPT_BASE_URL", oauthSrv.URL)
+
+		seatOAuth := newPinnedCodexAccount(750, service.StatusActive, true, false)
+		seatOAuth.Type = service.AccountTypeOAuth
+		seatOAuth.Credentials = map[string]any{"access_token": "tok-clean-750", "chatgpt_account_id": "acct-clean-750"}
+		ogOAuth := service.NewOpenAIGatewayService(
+			&codexModelsFailoverAccountRepo{accounts: []service.Account{seatOAuth}},
+			nil, nil, nil, nil, nil, nil, &config.Config{RunMode: config.RunModeSimple}, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil,
+		)
+		gwOAuthRepo := &gatewayModelsAccountRepoStub{byGroup: map[int64][]service.Account{750: {seatOAuth}}}
+		hOAuth := &GatewayHandler{
+			gatewayService:       service.NewGatewayService(gwOAuthRepo, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil),
+			openAIGatewayService: ogOAuth,
+			maxAccountSwitches:   3,
+		}
+		grpOAuth := &service.Group{ID: 750, Platform: service.PlatformOpenAI}
+		t.Cleanup(func() {
+			dppsDeleteCacheEntryForTest(dppsLiveModelsKeyForGroup(grpOAuth))
+		})
+		wo := httptest.NewRecorder()
+		co, _ := gin.CreateTestContext(wo)
+		co.Request = httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+		co.Set(string(middleware2.ContextKeyAPIKey), &service.APIKey{GroupID: &grpOAuth.ID, Group: grpOAuth})
+		hOAuth.Models(co)
+		require.Equal(t, http.StatusOK, wo.Code)
+		require.Equal(t, "false", wo.Header().Get("X-Models-Authoritative"))
+		var outOAuth struct {
+			Data []struct {
+				ID string `json:"id"`
+			} `json:"data"`
+		}
+		require.NoError(t, json.Unmarshal(wo.Body.Bytes(), &outOAuth))
+		gotOAuth := make([]string, 0, len(outOAuth.Data))
+		for _, it := range outOAuth.Data {
+			gotOAuth = append(gotOAuth, it.ID)
+		}
+		require.Subset(t, gotOAuth, goodSlugs)
+		for _, bad := range badSlugs {
+			require.NotContains(t, gotOAuth, bad)
+		}
+
+		// Pinned API-key upstream containing good + bad slugs also drops all bad slugs and sets X-Models-Authoritative: false.
+		pinnedSeat := newPinnedCodexAccount(751, service.StatusActive, true, false)
+		pinnedUp := &codexModelsPinnedHTTPUpstream{
+			bodies: map[int64]string{
+				751: `{"object":"list","data":[{"id":"openai/gpt-6.3-astra"},{"id":"gpt-5.3-codex"},{"id":"https://evil.example/v1/model"},{"id":"http://host/foo"},{"id":"alice:pass@host"},{"id":" gpt-6.3-pad "},{"id":"gpt-6.3\u00a0nb"},{"id":"gpt-seat-6.3"},{"id":"seat"}]}`,
+			},
+		}
+		ohPin := newPinnedCodexTestHandler([]service.Account{pinnedSeat}, pinnedUp, 3)
+		hPin := &GatewayHandler{openAIGatewayService: ohPin.gatewayService, maxAccountSwitches: 3}
+		grpPin := &service.Group{
+			ID:       751,
+			Platform: service.PlatformOpenAI,
+			CodexModelsManifestConfig: service.GroupCodexModelsManifestConfig{
+				Enabled:    true,
+				AccountIDs: []int64{751},
+			},
+		}
+		wp := httptest.NewRecorder()
+		cp, _ := gin.CreateTestContext(wp)
+		cp.Request = httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+		cp.Set(string(middleware2.ContextKeyAPIKey), &service.APIKey{GroupID: &grpPin.ID, Group: grpPin})
+		hPin.Models(cp)
+		require.Equal(t, http.StatusOK, wp.Code)
+		require.Equal(t, "false", wp.Header().Get("X-Models-Authoritative"))
+		var outPin struct {
+			Data []struct {
+				ID string `json:"id"`
+			} `json:"data"`
+		}
+		require.NoError(t, json.Unmarshal(wp.Body.Bytes(), &outPin))
+		gotPin := make([]string, 0, len(outPin.Data))
+		for _, it := range outPin.Data {
+			gotPin = append(gotPin, it.ID)
+		}
+		require.Equal(t, goodSlugs, gotPin)
+	})
+}
+
+type dppsDelegatedTestRepo struct {
+	codexModelsFailoverAccountRepo
+	byID map[int64]service.Account
+}
+
+func (r *dppsDelegatedTestRepo) GetByID(_ context.Context, id int64) (*service.Account, error) {
+	acc, ok := r.byID[id]
+	if !ok {
+		return nil, service.ErrNoAvailableAccounts
+	}
+	return &acc, nil
+}
+
+type dppsScriptedUpstream struct {
+	service.HTTPUpstream
+	fn func(req *http.Request) (*http.Response, error)
+}
+
+func (u *dppsScriptedUpstream) Do(req *http.Request, _ string, _ int64, _ int) (*http.Response, error) {
+	return u.fn(req)
 }
