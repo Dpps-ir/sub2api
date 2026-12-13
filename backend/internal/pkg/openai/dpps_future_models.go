@@ -52,6 +52,9 @@ func dppsIsMalformedFutureGPTVersion(canonical string) bool {
 	if strings.HasSuffix(canonical, "-") || strings.HasSuffix(canonical, ".") || strings.HasSuffix(canonical, "_") {
 		return true
 	}
+	if strings.Contains(canonical, "__") || strings.Contains(canonical, "_-") || strings.Contains(canonical, "-_") || strings.Contains(canonical, "--") {
+		return true
+	}
 	if mm[2] != "" {
 		minTrim := strings.TrimLeft(mm[2], "0")
 		if minTrim == "" {
@@ -64,7 +67,7 @@ func dppsIsMalformedFutureGPTVersion(canonical string) bool {
 			return true
 		}
 	}
-	return mm[3] != "" && mm[3][0] != '-'
+	return mm[3] != "" && mm[3][0] != '-' && mm[3][0] != '_'
 }
 
 var dppsFutureEffortSuffixes = []string{

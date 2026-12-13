@@ -170,9 +170,18 @@ func TestDppsFutureGPT6PlusEndToEndRoutingAndBilling(t *testing.T) {
 		require.NoError(t, validateGPT61RawEffort([]byte(`{"model":"gpt-6.3-astra","reasoning":{"effort":"max"}}`), "gpt-6.3-astra"))
 
 		// Round-8 Finding 7: service entry point preserves raw spelling and applies GPT-6+ checks before legacy handlers.
-		require.Error(t, validateGPT61RawEffort([]byte(`{"model":"gpt-7_nova","reasoning":{"effort":"high"}}`), "gpt-7-nova"))
-		require.Error(t, validateGPT61RawEffort([]byte(`{"model":"openai/gpt-7_nova","reasoning":{"effort":"high"}}`), "gpt-7-nova"))
-		require.Error(t, validateGPT61RawEffort([]byte(`{"model":"gpt-6.2_astra","reasoning":{"effort":"high"}}`), "gpt-6.2-astra"))
+		require.NoError(t, validateGPT61RawEffort([]byte(`{"model":"gpt-7_nova","reasoning":{"effort":"high"}}`), "gpt-7-nova"))
+		require.NoError(t, validateGPT61RawEffort([]byte(`{"model":"openai/gpt-7_nova","reasoning":{"effort":"high"}}`), "gpt-7-nova"))
+		require.NoError(t, validateGPT61RawEffort([]byte(`{"model":"gpt-6.2_astra","reasoning":{"effort":"high"}}`), "gpt-6.2-astra"))
+		require.NoError(t, validateGPT61RawEffort([]byte(`{"model":"gpt-6.3_astra","reasoning":{"effort":"high"}}`), "gpt-6.3-astra"))
+		for _, disallowedEff := range []string{"none", "minimal", "ultra", "persistent"} {
+			require.Error(t, validateGPT61RawEffort([]byte(fmt.Sprintf(`{"model":"gpt-6.3_astra","reasoning":{"effort":%q}}`, disallowedEff)), "gpt-6.3-astra"), disallowedEff)
+		}
+		for _, disallowedEff := range []string{"none", "minimal"} {
+			require.Error(t, validateGPT61RawEffort([]byte(fmt.Sprintf(`{"model":"gpt-6.2_astra","reasoning":{"effort":%q}}`, disallowedEff)), "gpt-6.2-astra"), disallowedEff)
+		}
+		require.Error(t, validateGPT61RawEffort([]byte(`{"model":"gpt-6.3__astra","reasoning":{"effort":"high"}}`), "gpt-6.3-astra"))
+		require.Error(t, validateGPT61RawEffort([]byte(`{"model":"gpt-6.3_-astra","reasoning":{"effort":"high"}}`), "gpt-6.3-astra"))
 		require.Error(t, validateGPT61RawEffort([]byte(`{"model":"gpt-6.2-nova.preview","reasoning":{"effort":"high"}}`), "gpt-6.2-nova.preview"))
 		require.Error(t, validateGPT61RawEffort([]byte(`{"model":"gpt-6.2-nova.preview","reasoning":{"effort":"high"}}`), "gpt-6.2-nova"))
 		require.Error(t, validateGPT61RawEffort([]byte(`{"model":"gpt-6.2-unknown","reasoning":{"effort":"high"}}`), "gpt-6.2-unknown"))

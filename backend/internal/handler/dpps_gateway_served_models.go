@@ -103,6 +103,60 @@ func dppsFilterNonCredentialIDs(ids []string) []string {
 	return out
 }
 
+func dppsFilterModelIDsWithSecrets(ids, secrets []string) ([]string, bool) {
+	if ids == nil {
+		return nil, false
+	}
+	out := make([]string, 0, len(ids))
+	stripped := false
+	for _, id := range ids {
+		if !service.DppsIsSafeModelID(id) || service.DppsIDContainsAnySecret(id, secrets) {
+			stripped = true
+			continue
+		}
+		out = append(out, id)
+	}
+	return out, stripped
+}
+
+func (h *GatewayHandler) dppsCollectGroupSecrets(ctx context.Context, groupID *int64, platform string) ([]string, bool) {
+	if h != nil && h.gatewayService != nil {
+		return h.gatewayService.DppsGroupEffectiveAuthSecrets(ctx, groupID, platform)
+	}
+	if h != nil && h.openAIGatewayService != nil {
+		return h.openAIGatewayService.DppsGroupEffectiveAuthSecrets(ctx, groupID, platform)
+	}
+	return nil, true
+}
+
+func (h *GatewayHandler) dppsFilterAccountModelIDs(ctx context.Context, groupID *int64, platform string, ids []string) ([]string, bool, bool) {
+	if ids == nil {
+		return nil, false, true
+	}
+	if len(ids) == 0 {
+		return []string{}, false, true
+	}
+	secrets, complete := h.dppsCollectGroupSecrets(ctx, groupID, platform)
+	var defaultSet map[string]bool
+	if !complete {
+		defaults := defaultModelIDsForPlatform(platform)
+		defaultSet = make(map[string]bool, len(defaults))
+		for _, id := range defaults {
+			defaultSet[id] = true
+		}
+	}
+	out := make([]string, 0, len(ids))
+	stripped := false
+	for _, id := range ids {
+		if !service.DppsIsSafeModelID(id) || service.DppsIDContainsAnySecret(id, secrets) || (!complete && !defaultSet[id]) {
+			stripped = true
+			continue
+		}
+		out = append(out, id)
+	}
+	return out, stripped, complete
+}
+
 // DppsServedModelIDs is the list GET /v1/models serves to a key of this group: the
 // same decisions as GatewayHandler.Models (pinned OpenAI discovery, platform
 // fallback lists, allowlist, composite routing) plus live Codex manifest slugs for
@@ -166,13 +220,21 @@ func (h *GatewayHandler) DppsServedModelIDs(ctx context.Context, group *service.
 	}
 
 	if platform == service.PlatformComposite && h.gatewayService != nil {
-		available := dppsFilterNonCredentialIDs(h.compositeAvailableModels(ctx, groupID, "", true))
+		rawAvailable := h.compositeAvailableModels(ctx, groupID, "", true)
+		available, _, secComplete := h.dppsFilterAccountModelIDs(ctx, groupID, platform, rawAvailable)
+		if !secComplete {
+			return nil, errors.New("account credential verification failed for composite model listing")
+		}
 		if group.ModelAllowlistEnabled() {
 			source := available
 			if len(source) == 0 {
 				source = defaultModelIDsForPlatform(service.PlatformComposite)
 			}
-			return dppsFilterNonCredentialIDs(group.ModelAllowlist.FilterForListing(source)), nil
+			filtered, _, secComplete2 := h.dppsFilterAccountModelIDs(ctx, groupID, platform, group.ModelAllowlist.FilterForListing(source))
+			if !secComplete2 {
+				return nil, errors.New("account credential verification failed for composite model listing")
+			}
+			return filtered, nil
 		}
 		if len(available) > 0 {
 			return available, nil
@@ -182,8 +244,16 @@ func (h *GatewayHandler) DppsServedModelIDs(ctx context.Context, group *service.
 
 	if platform == service.PlatformOpenAI && h.openAIGatewayService != nil {
 		var base []string
+		baseStripped := false
 		if h.gatewayService != nil {
-			base = dppsServedModelIDsFromAvailable(group, h.gatewayService.GetAvailableModels(ctx, groupID, platform))
+			rawAvailable := h.gatewayService.GetAvailableModels(ctx, groupID, platform)
+			var safeAvail []string
+			var secComplete bool
+			safeAvail, baseStripped, secComplete = h.dppsFilterAccountModelIDs(ctx, groupID, platform, rawAvailable)
+			if !secComplete {
+				return nil, errors.New("account credential verification failed for OpenAI model listing")
+			}
+			base = dppsServedModelIDsFromAvailable(group, safeAvail)
 		}
 		liveIDs, attempted, liveOutcome, err := h.dppsObserveLiveOpenAIModelsWithMode(ctx, group, true)
 		if err != nil {
@@ -196,20 +266,36 @@ func (h *GatewayHandler) DppsServedModelIDs(ctx context.Context, group *service.
 			return nil, nil
 		}
 		if len(liveIDs) == 0 {
+			if baseStripped {
+				return nil, errors.New("OpenAI models list contained filtered identifiers; not authoritative for events")
+			}
 			return base, nil
 		}
 		merged := dppsUniqueSortedIDs(append(append([]string(nil), base...), liveIDs...))
-		if group.ModelAllowlistEnabled() {
-			return group.ModelAllowlist.FilterForListing(merged), nil
+		secrets, secComplete := h.dppsCollectGroupSecrets(ctx, groupID, platform)
+		if !secComplete {
+			return nil, errors.New("account credential verification failed for OpenAI model listing")
 		}
-		return merged, nil
+		filtered, stripped := dppsFilterModelIDsWithSecrets(merged, secrets)
+		if baseStripped || stripped {
+			return nil, errors.New("OpenAI models list contained filtered identifiers; not authoritative for events")
+		}
+		if group.ModelAllowlistEnabled() {
+			return group.ModelAllowlist.FilterForListing(filtered), nil
+		}
+		return filtered, nil
 	}
 
 	if h.gatewayService == nil {
 		return nil, nil
 	}
 
-	return dppsServedModelIDsFromAvailable(group, h.gatewayService.GetAvailableModels(ctx, groupID, platform)), nil
+	rawAvailable := h.gatewayService.GetAvailableModels(ctx, groupID, platform)
+	safeAvail, _, secComplete := h.dppsFilterAccountModelIDs(ctx, groupID, platform, rawAvailable)
+	if !secComplete {
+		return nil, errors.New("account credential verification failed for model listing")
+	}
+	return dppsServedModelIDsFromAvailable(group, safeAvail), nil
 }
 
 type dppsLiveManifestOutcome uint8
@@ -710,32 +796,54 @@ func (h *GatewayHandler) dppsObserveLiveOpenAIModelsWithMode(ctx context.Context
 }
 
 func (h *GatewayHandler) dppsMergeLiveOpenAIModelsWithStatus(ctx context.Context, apiKey *service.APIKey, platform string, available []string) ([]string, bool) {
+	var groupID *int64
+	if apiKey != nil {
+		if apiKey.Group != nil {
+			gid := apiKey.Group.ID
+			groupID = &gid
+		} else if apiKey.GroupID != nil {
+			gid := *apiKey.GroupID
+			groupID = &gid
+		}
+	}
+	safeAvailable, baseStripped, secComplete := h.dppsFilterAccountModelIDs(ctx, groupID, platform, available)
 	if platform != service.PlatformOpenAI || apiKey == nil || apiKey.Group == nil ||
 		apiKey.Group.Platform != service.PlatformOpenAI || apiKey.Group.CodexModelsManifestConfig.Enabled {
-		return dppsFilterNonCredentialIDs(available), true
+		return safeAvailable, secComplete && !baseStripped
 	}
 	if h == nil || h.openAIGatewayService == nil {
-		return dppsFilterNonCredentialIDs(available), false
+		return safeAvailable, false
 	}
 	observed, _, outcome, err := h.dppsObserveLiveOpenAIModelsWithMode(ctx, apiKey.Group, false)
+	secrets, obsSecComplete := h.dppsCollectGroupSecrets(ctx, groupID, platform)
+	secComplete = secComplete && obsSecComplete
+	filterMerged := func(ids []string) ([]string, bool) {
+		if !secComplete {
+			return safeAvailable, false
+		}
+		return dppsFilterModelIDsWithSecrets(ids, secrets)
+	}
 	switch outcome {
 	case dppsLiveManifestAuthoritative:
 		if err != nil {
-			return dppsFilterNonCredentialIDs(available), false
+			return safeAvailable, false
 		}
-		return dppsFilterNonCredentialIDs(dppsMergeBaseAndLive(available, observed)), true
+		merged, mergedStripped := filterMerged(dppsMergeBaseAndLive(safeAvailable, observed))
+		return merged, secComplete && !baseStripped && !mergedStripped
 	case dppsLiveManifestCached, dppsLiveManifestPartial:
 		if err != nil {
-			return dppsFilterNonCredentialIDs(available), false
+			return safeAvailable, false
 		}
-		return dppsFilterNonCredentialIDs(dppsMergeBaseAndLive(available, observed)), false
+		merged, _ := filterMerged(dppsMergeBaseAndLive(safeAvailable, observed))
+		return merged, false
 	case dppsLiveManifestRetryable:
 		if len(observed) == 0 {
-			return dppsFilterNonCredentialIDs(available), false
+			return safeAvailable, false
 		}
-		return dppsFilterNonCredentialIDs(dppsMergeBaseAndLive(available, observed)), false
+		merged, _ := filterMerged(dppsMergeBaseAndLive(safeAvailable, observed))
+		return merged, false
 	default:
-		return dppsFilterNonCredentialIDs(available), false
+		return safeAvailable, false
 	}
 }
 

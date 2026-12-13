@@ -197,6 +197,8 @@ func TestDppsFutureGPT6PlusInstructionsAndEffort(t *testing.T) {
 		"gpt-7-",
 		"gpt-7-nova.",
 		"gpt-7-nova_",
+		"gpt-6.3__astra",
+		"gpt-6.3_-astra",
 		"gpt-7x-ultra",
 		"gpt-7x-persistent",
 		"gpt-7x-astra",
@@ -210,8 +212,19 @@ func TestDppsFutureGPT6PlusInstructionsAndEffort(t *testing.T) {
 	require.Error(t, DppsValidateFutureGPT6PlusRawEffort("gpt-7x-ultra", "gpt-6.3-astra", "high"))
 	require.Error(t, DppsValidateFutureGPT6PlusRawEffort("gpt-6.3x-astra", "gpt-6.3-astra", "high"))
 	require.Error(t, DppsValidateFutureGPT6PlusRawEffort("gpt-7-nova-", "gpt-7-nova", "high"))
-	require.Error(t, DppsValidateFutureGPT6PlusRawEffort("gpt-7_nova", "gpt-7-nova", "high"))
-	require.Error(t, DppsValidateFutureGPT6PlusRawEffort("gpt-6.2_astra", "gpt-6.2-astra", "high"))
+	require.NoError(t, DppsValidateFutureGPT6PlusRawEffort("gpt-7_nova", "gpt-7-nova", "high"))
+	require.NoError(t, DppsValidateFutureGPT6PlusRawEffort("gpt-6.2_astra", "gpt-6.2-astra", "high"))
+	require.Error(t, DppsValidateFutureGPT6PlusRawEffort("gpt-6.2_astra", "gpt-6.2-astra", "none"))
+	require.Error(t, DppsValidateFutureGPT6PlusRawEffort("gpt-6.2_astra", "gpt-6.2-astra", "minimal"))
+	require.Equal(t, "gpt-6.3-astra", DppsFutureGPT6PlusBaseID("gpt-6.3_astra"))
+	require.NoError(t, DppsValidateFutureGPT6PlusReasoningEffort("gpt-6.3_astra", "high"))
+	require.NoError(t, DppsValidateFutureGPT6PlusRawEffort("gpt-6.3_astra", "gpt-6.3-astra", "high"))
+	for _, disallowedEff := range []string{"none", "minimal", "ultra", "persistent"} {
+		require.Error(t, DppsValidateFutureGPT6PlusReasoningEffort("gpt-6.3_astra", disallowedEff), disallowedEff)
+		require.Error(t, DppsValidateFutureGPT6PlusRawEffort("gpt-6.3_astra", "gpt-6.3-astra", disallowedEff), disallowedEff)
+	}
+	require.Error(t, DppsValidateFutureGPT6PlusRawEffort("gpt-6.3__astra", "gpt-6.3-astra", "high"))
+	require.Error(t, DppsValidateFutureGPT6PlusRawEffort("gpt-6.3_-astra", "gpt-6.3-astra", "high"))
 	require.Error(t, DppsValidateFutureGPT6PlusRawEffort("gpt-6.2-nova.preview", "gpt-6.2-nova", "high"))
 	require.Error(t, DppsValidateFutureGPT6PlusRawEffort("gpt-6.2-unknown", "gpt-6.2-unknown", "high"))
 	require.Error(t, DppsValidateFutureGPT6PlusRawEffort("gpt-6.2-terra-astra", "gpt-6.2-terra-astra", "high"))

@@ -17,6 +17,7 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/xai"
 	middleware2 "github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
@@ -2023,9 +2024,8 @@ func TestDppsPinnedOpenAIModelsHTTP_AmbiguousCaseFoldedKeysAndNilService(t *test
 			},
 		}
 		og := service.NewOpenAIGatewayService(repo, nil, nil, nil, nil, nil, nil, &config.Config{RunMode: config.RunModeSimple}, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
-		gwRepo := &gatewayModelsAccountRepoStub{byGroup: map[int64][]service.Account{731: {shadowSeat}}}
 		h := &GatewayHandler{
-			gatewayService:       service.NewGatewayService(gwRepo, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil),
+			gatewayService:       service.NewGatewayService(repo, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil),
 			openAIGatewayService: og,
 			maxAccountSwitches:   3,
 		}
@@ -2699,18 +2699,31 @@ func TestDppsPinnedOpenAIModelsHTTP_AmbiguousCaseFoldedKeysAndNilService(t *test
 		t.Cleanup(func() { dppsDeleteCacheEntryForTest(grpKey) })
 
 		var mode atomic.Int32 // 0=retired, 1=403, 2=503, 3=postprune
+		var phase403 atomic.Int32
 		started403 := make(chan struct{})
 		release403 := make(chan struct{})
 		var startOnce, relOnce sync.Once
 		closeRel := func() { relOnce.Do(func() { close(release403) }) }
 		defer closeRel()
 
+		started403P2 := make(chan struct{})
+		release403P2 := make(chan struct{})
+		var startOnceP2, relOnceP2 sync.Once
+		closeRelP2 := func() { relOnceP2.Do(func() { close(release403P2) }) }
+		defer closeRelP2()
+
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			w.Header().Set("Content-Type", "application/json")
 			switch mode.Load() {
 			case 1:
-				startOnce.Do(func() { close(started403) })
-				<-release403
+				switch phase403.Load() {
+				case 0:
+					startOnce.Do(func() { close(started403) })
+					<-release403
+				case 1:
+					startOnceP2.Do(func() { close(started403P2) })
+					<-release403P2
+				}
 				w.WriteHeader(http.StatusForbidden)
 				_, _ = w.Write([]byte(`{"error":{"message":"forbidden"}}`))
 			case 2:
@@ -2781,9 +2794,13 @@ func TestDppsPinnedOpenAIModelsHTTP_AmbiguousCaseFoldedKeysAndNilService(t *test
 		clockUnix.Store(baseTime.Add(10 * time.Minute).UnixNano())
 		require.Contains(t, getHTTP(h3).Body.String(), `"gpt-6.3-retired"`)
 
+		phase403.Store(1)
 		clockUnix.Store(baseTime.Add(12 * time.Minute).UnixNano())
 		mode.Store(1)
 		_ = getHTTP(h3)
+		<-started403P2
+		phase403.Store(2)
+		closeRelP2()
 		require.Eventually(t, func() bool {
 			return og3.DppsAnyAccountRejectedAfter(map[int64]uint64{seat1.ID: 0})
 		}, 2*time.Second, 5*time.Millisecond)
@@ -2823,8 +2840,17 @@ func TestDppsPinnedOpenAIModelsHTTP_AmbiguousCaseFoldedKeysAndNilService(t *test
 			service.PlatformAnthropic,
 			[]string{"gpt-6.3-astra", "gpt-seat-6.3", "gpt_seat_preview", "seat", "https://evil.example/v1/model"},
 		)
-		require.True(t, auth)
+		require.False(t, auth)
 		require.Equal(t, []string{"gpt-6.3-astra"}, merged)
+
+		cleanMerged, cleanAuth := h.dppsMergeLiveOpenAIModelsWithStatus(
+			context.Background(),
+			nonOpenAIKey,
+			service.PlatformAnthropic,
+			[]string{"gpt-6.3-astra"},
+		)
+		require.True(t, cleanAuth)
+		require.Equal(t, []string{"gpt-6.3-astra"}, cleanMerged)
 	})
 
 	t.Run("underscore_delimited_g17_slugs_blocked_and_shadow_sibling_rejection_invalidates_group_cache", func(t *testing.T) {
@@ -2906,7 +2932,7 @@ func TestDppsPinnedOpenAIModelsHTTP_AmbiguousCaseFoldedKeysAndNilService(t *test
 		og := service.NewOpenAIGatewayService(repo, nil, nil, nil, nil, nil, nil, &config.Config{RunMode: config.RunModeSimple}, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
 		og.DppsSetCatalogCacheNow(func() time.Time { return time.Unix(0, clockUnix.Load()) })
 		h := &GatewayHandler{
-			gatewayService:       service.NewGatewayService(&gatewayModelsAccountRepoStub{byGroup: map[int64][]service.Account{grpA.ID: {shadowA}}}, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil),
+			gatewayService:       service.NewGatewayService(repo, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil),
 			openAIGatewayService: og,
 			maxAccountSwitches:   3,
 		}
@@ -3038,6 +3064,197 @@ func TestDppsPinnedOpenAIModelsHTTP_AmbiguousCaseFoldedKeysAndNilService(t *test
 		require.Equal(t, http.StatusServiceUnavailable, rec.Code, rec.Body.String())
 		require.Equal(t, "false", rec.Header().Get("X-Models-Authoritative"))
 		require.NotContains(t, rec.Body.String(), "gpt-6.3-retired-pinned-shadow")
+	})
+
+	t.Run("outage_filters_opaque_mapped_credentials_g17_parity_and_lists_valid_underscore_astra", func(t *testing.T) {
+		parentOpaque := "parent-opaque-tok-alpha"
+		directOpaque := "direct-opaque-key-beta"
+		parentID := int64(830)
+		parentAcc := service.Account{
+			ID:          parentID,
+			Platform:    service.PlatformOpenAI,
+			Type:        service.AccountTypeOAuth,
+			Status:      service.StatusActive,
+			Schedulable: false,
+			Concurrency: 1,
+			Credentials: map[string]any{"access_token": parentOpaque, "chatgpt_account_id": "acct-alpha"},
+		}
+		shadowAcc := service.Account{
+			ID:              831,
+			Platform:        service.PlatformOpenAI,
+			Type:            service.AccountTypeOAuth,
+			Status:          service.StatusActive,
+			Schedulable:     true,
+			Concurrency:     1,
+			ParentAccountID: &parentID,
+			Credentials: map[string]any{
+				"model_mapping": map[string]any{
+					"gpt-6.1-sol": parentOpaque,
+					parentOpaque:  parentOpaque,
+					directOpaque:  directOpaque,
+				},
+			},
+		}
+		directAcc := service.Account{
+			ID:          832,
+			Platform:    service.PlatformOpenAI,
+			Type:        service.AccountTypeAPIKey,
+			Status:      service.StatusActive,
+			Schedulable: true,
+			Concurrency: 1,
+			Credentials: map[string]any{
+				"api_key":  directOpaque,
+				"base_url": "https://api.example.invalid/v1",
+			},
+		}
+
+		var out503 atomic.Bool
+		out503.Store(true)
+		srvOut := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if out503.Load() {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = w.Write([]byte(`{"error":{"message":"outage"}}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"models":[{"slug":"gpt-6.3_astra"},{"slug":"openai/gpt-6.3-astra"},{"slug":"gpt-6.3-unseated"},{"slug":"gpt-5.3-codex"},{"slug":"gpt-6.3-openai-preview"},{"slug":"gpt-6.3-liara-preview"},{"slug":"gpt_liara_preview"},{"slug":"gpt_noqte_1"},{"slug":"gpt_upstream_1"},{"slug":"gpt_agy_1"},{"slug":"gpt_1xai_1"},{"slug":"gpt-6.3-chatgpt-plus"},{"slug":"gpt_usdt_preview"},{"slug":"cx/gpt-6.3-astra"}]}`))
+		}))
+		defer srvOut.Close()
+		t.Setenv("SUB2API_TEST_CHATGPT_BASE_URL", srvOut.URL)
+
+		grp := &service.Group{ID: 831, Platform: service.PlatformOpenAI}
+		grpKey := dppsLiveModelsKeyForGroup(grp)
+		t.Cleanup(func() { dppsDeleteCacheEntryForTest(grpKey) })
+
+		repo := &dppsDelegatedTestRepo{
+			codexModelsFailoverAccountRepo: codexModelsFailoverAccountRepo{
+				accounts: []service.Account{shadowAcc, directAcc},
+			},
+			byID: map[int64]service.Account{
+				parentID:     parentAcc,
+				shadowAcc.ID: shadowAcc,
+				directAcc.ID: directAcc,
+			},
+		}
+		og := service.NewOpenAIGatewayService(repo, nil, nil, nil, nil, nil, nil, &config.Config{RunMode: config.RunModeSimple}, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+		gw := service.NewGatewayService(repo, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+		h := &GatewayHandler{gatewayService: gw, openAIGatewayService: og, maxAccountSwitches: 3}
+
+		recOut := httptest.NewRecorder()
+		cOut, _ := gin.CreateTestContext(recOut)
+		cOut.Request = httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+		cOut.Set(string(middleware2.ContextKeyAPIKey), &service.APIKey{GroupID: &grp.ID, Group: grp})
+		h.Models(cOut)
+		require.Equal(t, http.StatusOK, recOut.Code, recOut.Body.String())
+		require.Equal(t, "false", recOut.Header().Get("X-Models-Authoritative"))
+		require.Contains(t, recOut.Body.String(), `"gpt-6.1-sol"`)
+		require.NotContains(t, recOut.Body.String(), parentOpaque)
+		require.NotContains(t, recOut.Body.String(), directOpaque)
+
+		// Shadow parent lookup failure must fail closed on custom mapped IDs while keeping known defaults non-authoritative.
+		delete(repo.byID, parentID)
+		shadowFail := shadowAcc
+		shadowFail.Credentials = map[string]any{
+			"model_mapping": map[string]any{
+				"gpt-6.1-sol":               "gpt-6.1-sol",
+				"custom-unverified-mapped":  "custom-unverified-mapped",
+				"parent-opaque-unreachable": "parent-opaque-unreachable",
+			},
+		}
+		repo.accounts = []service.Account{shadowFail}
+		gwFail := service.NewGatewayService(repo, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+		hFailSec := &GatewayHandler{gatewayService: gwFail, openAIGatewayService: og, maxAccountSwitches: 3}
+		recFailSec := httptest.NewRecorder()
+		cFailSec, _ := gin.CreateTestContext(recFailSec)
+		cFailSec.Request = httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+		cFailSec.Set(string(middleware2.ContextKeyAPIKey), &service.APIKey{GroupID: &grp.ID, Group: grp})
+		hFailSec.Models(cFailSec)
+		require.Equal(t, http.StatusOK, recFailSec.Code)
+		require.Equal(t, "false", recFailSec.Header().Get("X-Models-Authoritative"))
+		require.Contains(t, recFailSec.Body.String(), `"gpt-6.1-sol"`)
+		require.NotContains(t, recFailSec.Body.String(), "custom-unverified-mapped")
+		require.NotContains(t, recFailSec.Body.String(), "parent-opaque-unreachable")
+		_, errServedFail := hFailSec.DppsServedModelIDs(context.Background(), grp)
+		require.Error(t, errServedFail)
+
+		// Restore repo, enable live upstream with full G-17 parity fixture + gpt-6.3_astra, verify unpinned AND pinned HTTP + request validation.
+		repo.byID[parentID] = parentAcc
+		repo.accounts = []service.Account{shadowAcc, directAcc}
+		out503.Store(false)
+		dppsDeleteCacheEntryForTest(grpKey)
+		hLive := &GatewayHandler{
+			gatewayService:       service.NewGatewayService(repo, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil),
+			openAIGatewayService: og,
+			maxAccountSwitches:   3,
+		}
+		recUnp := httptest.NewRecorder()
+		cUnp, _ := gin.CreateTestContext(recUnp)
+		cUnp.Request = httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+		cUnp.Set(string(middleware2.ContextKeyAPIKey), &service.APIKey{GroupID: &grp.ID, Group: grp})
+		hLive.Models(cUnp)
+		require.Equal(t, http.StatusOK, recUnp.Code, recUnp.Body.String())
+		require.Equal(t, "false", recUnp.Header().Get("X-Models-Authoritative"))
+		for _, bad := range []string{
+			parentOpaque, directOpaque,
+			"gpt-6.3-openai-preview", "gpt-6.3-liara-preview", "gpt_liara_preview", "gpt_noqte_1", "gpt_upstream_1",
+			"gpt_agy_1", "gpt_1xai_1", "gpt-6.3-chatgpt-plus", "gpt_usdt_preview", "cx/gpt-6.3-astra",
+		} {
+			require.NotContains(t, recUnp.Body.String(), bad, "unpinned HTTP leaked %q", bad)
+		}
+
+		var unpResp struct {
+			Data []struct {
+				ID string `json:"id"`
+			} `json:"data"`
+		}
+		require.NoError(t, json.Unmarshal(recUnp.Body.Bytes(), &unpResp))
+		unpIDs := make([]string, 0, len(unpResp.Data))
+		var listedAstra string
+		for _, item := range unpResp.Data {
+			unpIDs = append(unpIDs, item.ID)
+			if item.ID == "gpt-6.3_astra" {
+				listedAstra = item.ID
+			}
+		}
+		require.Equal(t, "gpt-6.3_astra", listedAstra)
+		require.Contains(t, unpIDs, "openai/gpt-6.3-astra")
+		require.Contains(t, unpIDs, "gpt-6.3-unseated")
+		require.Contains(t, unpIDs, "gpt-5.3-codex")
+		require.NoError(t, openai.DppsValidateFutureGPT6PlusReasoningEffort(listedAstra, "high"))
+		require.Error(t, openai.DppsValidateFutureGPT6PlusReasoningEffort(listedAstra, "none"))
+		require.Error(t, openai.DppsValidateFutureGPT6PlusReasoningEffort(listedAstra, "minimal"))
+		require.Error(t, openai.DppsValidateFutureGPT6PlusReasoningEffort(listedAstra, "ultra"))
+		require.NoError(t, openai.DppsValidateFutureGPT6PlusRawEffort(listedAstra, openai.DppsFutureGPT6PlusBaseID(listedAstra), "high"))
+		require.Error(t, openai.DppsValidateFutureGPT6PlusRawEffort(listedAstra, openai.DppsFutureGPT6PlusBaseID(listedAstra), "none"))
+
+		// Pinned HTTP listing must match the exact same G-17 parity and expose gpt-6.3_astra.
+		pinAcc := newPinnedCodexAccount(835, service.StatusActive, true, false)
+		pinGrp := &service.Group{
+			ID:                        835,
+			Platform:                  service.PlatformOpenAI,
+			CodexModelsManifestConfig: service.GroupCodexModelsManifestConfig{Enabled: true, AccountIDs: []int64{835}},
+		}
+		pinUp := &codexModelsPinnedHTTPUpstream{
+			bodies: map[int64]string{835: `{"object":"list","data":[{"id":"gpt-6.3_astra"},{"id":"openai/gpt-6.3-astra"},{"id":"gpt-6.3-unseated"},{"id":"gpt-5.3-codex"},{"id":"gpt-6.3-openai-preview"},{"id":"gpt-6.3-liara-preview"},{"id":"gpt_liara_preview"},{"id":"gpt_noqte_1"},{"id":"gpt_upstream_1"},{"id":"gpt_agy_1"},{"id":"gpt_1xai_1"},{"id":"gpt-6.3-chatgpt-plus"},{"id":"gpt_usdt_preview"},{"id":"cx/gpt-6.3-astra"}]}`},
+		}
+		hPin := &GatewayHandler{openAIGatewayService: dppsNewCustomPinnedOpenAISvc([]service.Account{pinAcc}, pinUp), maxAccountSwitches: 3}
+		recPin := httptest.NewRecorder()
+		cPin, _ := gin.CreateTestContext(recPin)
+		cPin.Request = httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+		cPin.Set(string(middleware2.ContextKeyAPIKey), &service.APIKey{GroupID: &pinGrp.ID, Group: pinGrp})
+		hPin.Models(cPin)
+		require.Equal(t, http.StatusOK, recPin.Code, recPin.Body.String())
+		require.Equal(t, "false", recPin.Header().Get("X-Models-Authoritative"))
+		for _, bad := range []string{
+			"gpt-6.3-openai-preview", "gpt-6.3-liara-preview", "gpt_liara_preview", "gpt_noqte_1", "gpt_upstream_1",
+			"gpt_agy_1", "gpt_1xai_1", "gpt-6.3-chatgpt-plus", "gpt_usdt_preview", "cx/gpt-6.3-astra",
+		} {
+			require.NotContains(t, recPin.Body.String(), bad, "pinned HTTP leaked %q", bad)
+		}
+		require.Contains(t, recPin.Body.String(), `"gpt-6.3_astra"`)
+		require.Contains(t, recPin.Body.String(), `"openai/gpt-6.3-astra"`)
+		require.Contains(t, recPin.Body.String(), `"gpt-6.3-unseated"`)
+		require.Contains(t, recPin.Body.String(), `"gpt-5.3-codex"`)
 	})
 }
 

@@ -1147,7 +1147,7 @@ var (
 	dppsSafeModelSlugRE     = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,127}$`)
 	dppsURLUserinfoRE       = regexp.MustCompile(`(?i)(?:[a-z][a-z0-9+.-]*:)?//[^\s/?#@]*@`)
 	dppsCredShapeRE         = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])(?:(?:bearer|basic|token|apikey|api_key|api-key)\s+[a-z0-9._~+/=-]{4,}|(?:bearer|basic|token|apikey|secret)\s*(?::|=)\s*\S+|(?:x-?api-?key|x-?auth-?token|x-?access-?token|api[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|id[_-]?token|session[_-]?token|client[_-]?secret|secret[_-]?key|private[_-]?key|password|passwd|cookie|set-cookie|authorization|proxy-authorization)\s*(?::|=|\s+)\s*\S+|(?:sk-[a-z0-9_-]{8,}|sk_(?:live|test)_[a-z0-9_-]{8,}|nsin_[a-z0-9_-]{8,}|github_pat_[a-z0-9_]{8,}|gh[pousr]_[a-z0-9]{8,}|glpat-[a-z0-9_-]{8,}|xai-[a-z0-9_-]{8,}|xox[baprs]-[a-z0-9-]{8,}|akia[0-9a-z]{12,}|aiza[0-9a-z_-]{16,}|eyj[a-z0-9_-]{8,}\.[a-z0-9_-]{8,}\.[a-z0-9_-]{6,}))`)
-	dppsG17ForbiddenModelRE = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])(?:seats?|yeta|nsin)(?:$|[^a-z0-9])|(?:^|[^a-z0-9])arvan|dpps[ _.-]?pool|dpps[ _.-]?plan[ _.-]|plus[ _.-]?(?:seat|account|plan)|sub[ _.-]?2[ _.-]?api|9[ _.-]?router|nine[ _.-]?router|open[ _.-]?router|lite[ _.-]?llm|anti[ _.-]?gravity`)
+	dppsG17ForbiddenModelRE = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])(?:seats?|agy|yeta|noqte|liara|1xai|nsin|usdt|tether)(?:$|[^a-z0-9])|(?:^|[^a-z0-9])(?:arvan|upstream)|(?:^|[^a-z0-9])openai(?:[^/a-z0-9]|$)|figma|nobitex|avalai|metisai|gapgpt|impeccable|dpps[ _.-]?pool|dpps[ _.-]?plan[ _.-]|plus[ _.-]?(?:seat|account|plan)|chatgpt[ _.-]?plus|chat[ _.-]?gpt|sub[ _.-]?2[ _.-]?api|9[ _.-]?router|nine[ _.-]?router|open[ _.-]?router|lite[ _.-]?llm|anti[ _.-]?gravity|usdt_toman|toman_per_usdt|toman_per_usd|spread_bps|(?:^|[^a-z0-9])(?:af|ag|bm|br|brx|bzl|cbai|cbcn|cc|cl|cu|cx|dv|el|gc|gcli|gh|gpse|if|kc|kgw|kr|mm|mmf|mmg|oc|ocz|qd|qdcn|tr|uc|ws|zd)/[a-z0-9]+(?:[.-][a-z0-9]+)+`)
 )
 
 func dppsLooksLikeCredentialString(s string) bool {
@@ -2337,4 +2337,55 @@ func (s *OpenAIGatewayService) DppsListSchedulableOpenAIOAuthAccounts(ctx contex
 		out = append(out, hydrated)
 	}
 	return out, hasAnySchedulable, truncated, nil
+}
+
+func dppsCollectEffectiveAuthSecrets(ctx context.Context, repo AccountRepository, groupID *int64, _ string) ([]string, bool) {
+	if repo == nil {
+		return nil, true
+	}
+	var (
+		accounts []Account
+		err      error
+	)
+	if groupID != nil {
+		accounts, err = repo.ListSchedulableByGroupID(ctx, *groupID)
+	} else {
+		accounts, err = repo.ListSchedulable(ctx)
+	}
+	if err != nil {
+		return nil, false
+	}
+	complete := true
+	seen := make(map[string]struct{})
+	out := make([]string, 0)
+	for i := range accounts {
+		credAcc, cerr := resolveCredentialAccount(ctx, repo, &accounts[i])
+		if cerr != nil {
+			complete = false
+			credAcc = nil
+		}
+		for _, sec := range DppsEffectiveAuthSecrets(&accounts[i], credAcc, "", nil) {
+			out = dppsAppendUniqueSecret(out, seen, sec)
+		}
+	}
+	sort.Strings(out)
+	return out, complete
+}
+
+// DppsGroupEffectiveAuthSecrets collects all unique effective credential secrets
+// across schedulable accounts (and resolved shadow owners) in the target scope.
+func (s *GatewayService) DppsGroupEffectiveAuthSecrets(ctx context.Context, groupID *int64, platform string) ([]string, bool) {
+	if s == nil {
+		return nil, true
+	}
+	return dppsCollectEffectiveAuthSecrets(ctx, s.accountRepo, groupID, platform)
+}
+
+// DppsGroupEffectiveAuthSecrets collects all unique effective credential secrets
+// across schedulable accounts (and resolved shadow owners) in the target scope.
+func (s *OpenAIGatewayService) DppsGroupEffectiveAuthSecrets(ctx context.Context, groupID *int64, platform string) ([]string, bool) {
+	if s == nil {
+		return nil, true
+	}
+	return dppsCollectEffectiveAuthSecrets(ctx, s.accountRepo, groupID, platform)
 }
