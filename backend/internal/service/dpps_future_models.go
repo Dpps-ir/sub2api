@@ -394,8 +394,12 @@ func (c *dppsServiceCatalogCache) endFetchSeq(key string) {
 	}
 	if n := c.inFlight[key] - 1; n > 0 {
 		c.inFlight[key] = n
-	} else {
-		delete(c.inFlight, key)
+		return
+	}
+	delete(c.inFlight, key)
+	if _, resident := c.entries[key]; !resident {
+		delete(c.keyVersion, key)
+		delete(c.keyFetchSeq, key)
 	}
 }
 
@@ -1037,10 +1041,33 @@ func dppsDecodeStrictJSONPayload(raw json.RawMessage) (any, error) {
 	return v, nil
 }
 
+var dppsSensitiveJSONFieldNameRE = regexp.MustCompile(`(?i)^(?:x[_-]?)?(?:access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|session[_-]?token|bearer[_-]?token|csrf[_-]?token|oauth[_-]?token|api[_-]?key|secret[_-]?key|private[_-]?key|signing[_-]?key|encryption[_-]?key|master[_-]?key|client[_-]?secret|webhook[_-]?secret|shared[_-]?secret|secret|secrets|password|passwd|pwd|credential|credentials|authorization|proxy[_-]?authorization|cookie|set[_-]?cookie|headers|custom[_-]?headers)$`)
+
+func dppsIsSensitiveJSONFieldName(k string) bool {
+	lk := strings.ToLower(strings.TrimSpace(k))
+	if lk == "" {
+		return false
+	}
+	if dppsSensitiveJSONFieldNameRE.MatchString(lk) {
+		return true
+	}
+	for _, suf := range []string{"_secret", "-secret", "_password", "-password", "_passwd", "-passwd", "_api_key", "-api-key", "_access_token", "-access-token", "_refresh_token", "-refresh-token", "_auth_token", "-auth-token", "_session_token", "-session-token", "_private_key", "-private-key", "_cookie", "-cookie"} {
+		if strings.HasSuffix(lk, suf) {
+			return true
+		}
+	}
+	return false
+}
+
 func dppsSanitizeJSONValue(v any, idField string, isRootItem bool, secrets []string) (any, bool) {
 	switch tv := v.(type) {
 	case string:
 		if DppsIDContainsAnySecret(tv, secrets) || dppsCredShapeRE.MatchString(tv) {
+			return nil, true
+		}
+		return tv, false
+	case json.Number:
+		if DppsIDContainsAnySecret(tv.String(), secrets) {
 			return nil, true
 		}
 		return tv, false
@@ -1066,7 +1093,7 @@ func dppsSanitizeJSONValue(v any, idField string, isRootItem bool, secrets []str
 				out[k] = mv
 				continue
 			}
-			if DppsIDContainsAnySecret(k, secrets) || dppsCredShapeRE.MatchString(k) {
+			if dppsIsSensitiveJSONFieldName(k) || DppsIDContainsAnySecret(k, secrets) || dppsCredShapeRE.MatchString(k) {
 				scrubbed = true
 				continue
 			}
@@ -1192,7 +1219,7 @@ func dppsSanitizeOpenAIModelsBody(rawBody []byte, fromManifest bool, secrets []s
 		if k == field {
 			continue
 		}
-		if DppsIDContainsAnySecret(k, secrets) || dppsCredShapeRE.MatchString(k) {
+		if dppsIsSensitiveJSONFieldName(k) || DppsIDContainsAnySecret(k, secrets) || dppsCredShapeRE.MatchString(k) {
 			delete(envelope, k)
 			continue
 		}

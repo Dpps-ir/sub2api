@@ -1954,17 +1954,20 @@ func TestDppsPinnedOpenAIModelsHTTP_AmbiguousCaseFoldedKeysAndNilService(t *test
 		hdrSecret := "aaaa-hdr-test-1111"
 		cookieSecret := "bbbb-cook-test-2222"
 		akSecret := "cccc-ak-test-3333"
+		pinSecret := "998877665544"
 		seat := newPinnedCodexAccount(752, service.StatusActive, true, false)
 		seat.Credentials = map[string]any{
 			"api_key":                akSecret,
 			"base_url":               "https://custhdr.example/v1",
 			"custom_headers_enabled": true,
-			"custom_headers":         map[string]any{"X-Tenant-Auth": "Token " + hdrSecret, "Cookie": fmt.Sprintf(`sid="%s"`, cookieSecret)},
+			"custom_headers":         map[string]any{"X-Tenant-Auth": "Token " + hdrSecret, "X-Tenant-Pin": pinSecret, "Cookie": fmt.Sprintf(`sid="%s"`, cookieSecret)},
 		}
 		up := &codexModelsPinnedHTTPUpstream{
 			bodies: map[int64]string{
-				752: fmt.Sprintf(`{"object":"list","meta":%q,%q:%q,"root_%s":"ok","data":[{"id":"gpt-6.3-safe","description":%q,%q:"leak","nested":{"ok":"clean"}},{"id":"gpt-6.3-dupnest","nested":{"note":%q,"note":"clean"}},{"id":%q},{"id":%q}]}`,
-					cookieSecret, hdrSecret, "val", akSecret, "desc "+hdrSecret, hdrSecret, hdrSecret, hdrSecret, cookieSecret),
+				752: fmt.Sprintf(`{"object":"list","meta":%q,%q:%q,"root_%s":"ok","access_token":"opaque-unfamiliar-tok","reflected_pin":%s,"data":[{"id":"gpt-6.3-safe","max_output_tokens":128000,"access_token":"opaque-unfamiliar-tok","tenant_secret":12345,"reflected_pin":%s,"description":%q,%q:"leak","nested":{"ok":"clean"}},{"id":"gpt-6.3-dupnest","nested":{"note":%q,"note":"clean"}},{"id":%q},{"id":%q}]}`,
+					cookieSecret, hdrSecret, "val", akSecret, pinSecret, pinSecret, "desc "+hdrSecret, hdrSecret, hdrSecret, hdrSecret, cookieSecret),
+				753: fmt.Sprintf(`{"object":"list","root_%s":"ok","access_token":"opaque-unfamiliar-tok","reflected_pin":%s,"models":[{"slug":"gpt-6.3-safe","context_window":400000,"max_output_tokens":128000,"access_token":"opaque-unfamiliar-tok","tenant_secret":12345,"reflected_pin":%s}]}`,
+					akSecret, pinSecret, pinSecret),
 			},
 		}
 		og := service.NewOpenAIGatewayService(
@@ -1973,16 +1976,21 @@ func TestDppsPinnedOpenAIModelsHTTP_AmbiguousCaseFoldedKeysAndNilService(t *test
 			up,
 			nil, nil, nil, nil, nil, nil, nil, nil,
 		)
-		// Cold fetch + cache write.
+		// Cold fetch + cache write (/v1/models fallback normalized into manifest).
 		r1, live1, comp1, err1 := og.DppsFetchCodexModelsManifestWithCompleteness(context.Background(), &seat, "", "", true)
 		require.NoError(t, err1)
 		require.True(t, live1)
 		require.False(t, comp1)
 		require.Contains(t, string(r1.Body), "gpt-6.3-safe")
+		require.Contains(t, string(r1.Body), `"context_window":272000`)
 		require.NotContains(t, string(r1.Body), hdrSecret)
 		require.NotContains(t, string(r1.Body), cookieSecret)
 		require.NotContains(t, string(r1.Body), akSecret)
+		require.NotContains(t, string(r1.Body), pinSecret)
 		require.NotContains(t, string(r1.Body), "root_")
+		require.NotContains(t, string(r1.Body), "access_token")
+		require.NotContains(t, string(r1.Body), "opaque-unfamiliar-tok")
+		require.NotContains(t, string(r1.Body), "tenant_secret")
 
 		// Warm cached read via handler /v1/models.
 		r2, live2, comp2, err2 := og.DppsFetchCodexModelsManifestWithCompleteness(context.Background(), &seat, "", "", false)
@@ -1990,10 +1998,40 @@ func TestDppsPinnedOpenAIModelsHTTP_AmbiguousCaseFoldedKeysAndNilService(t *test
 		require.False(t, live2)
 		require.False(t, comp2)
 		require.Contains(t, string(r2.Body), "gpt-6.3-safe")
+		require.Contains(t, string(r2.Body), `"context_window":272000`)
 		require.NotContains(t, string(r2.Body), hdrSecret)
 		require.NotContains(t, string(r2.Body), cookieSecret)
 		require.NotContains(t, string(r2.Body), akSecret)
+		require.NotContains(t, string(r2.Body), pinSecret)
 		require.NotContains(t, string(r2.Body), "root_")
+		require.NotContains(t, string(r2.Body), "access_token")
+		require.NotContains(t, string(r2.Body), "opaque-unfamiliar-tok")
+		require.NotContains(t, string(r2.Body), "tenant_secret")
+
+		// Native manifest read (cold + warm): preserves max_output_tokens while dropping sensitive field names and numeric secrets.
+		seatNative := seat
+		seatNative.ID = 753
+		rm1, liveM1, compM1, errM1 := og.DppsFetchCodexModelsManifestWithCompleteness(context.Background(), &seatNative, "", "", true)
+		require.NoError(t, errM1)
+		require.True(t, liveM1)
+		require.True(t, compM1)
+		require.Contains(t, string(rm1.Body), `"max_output_tokens":128000`)
+		require.NotContains(t, string(rm1.Body), akSecret)
+		require.NotContains(t, string(rm1.Body), pinSecret)
+		require.NotContains(t, string(rm1.Body), "access_token")
+		require.NotContains(t, string(rm1.Body), "opaque-unfamiliar-tok")
+		require.NotContains(t, string(rm1.Body), "tenant_secret")
+
+		rm2, liveM2, compM2, errM2 := og.DppsFetchCodexModelsManifestWithCompleteness(context.Background(), &seatNative, "", "", false)
+		require.NoError(t, errM2)
+		require.False(t, liveM2)
+		require.True(t, compM2)
+		require.Contains(t, string(rm2.Body), `"max_output_tokens":128000`)
+		require.NotContains(t, string(rm2.Body), akSecret)
+		require.NotContains(t, string(rm2.Body), pinSecret)
+		require.NotContains(t, string(rm2.Body), "access_token")
+		require.NotContains(t, string(rm2.Body), "opaque-unfamiliar-tok")
+		require.NotContains(t, string(rm2.Body), "tenant_secret")
 	})
 
 	t.Run("non_openai_early_return_filters_g17_slugs", func(t *testing.T) {

@@ -555,7 +555,6 @@ func TestDppsServiceCatalogCache_Delayed304AndAsyncLiveFlag(t *testing.T) {
 	// (b) newer oversized finishing BEFORE older normal clears stale entry, returns live == true, and older normal returns live == false.
 	bigKeyB := "acct-oversized-b"
 	bSeq1 := cBig.beginFetchSeq(bigKeyB)
-	defer cBig.endFetchSeq(bigKeyB)
 	cBig.set(bigKeyB, dppsCatalogEntry{resp: &OpenAIModelsResponse{Body: []byte(`{"models":[{"slug":"stale"}]}`)}}, time.Now())
 	bSeq2 := cBig.beginFetchSeq(bigKeyB)
 	_, wroteNewBig := cBig.setIfNotSuperseded(bigKeyB, bSeq2, dppsCatalogEntry{
@@ -568,7 +567,25 @@ func TestDppsServiceCatalogCache_Delayed304AndAsyncLiveFlag(t *testing.T) {
 	_, wroteLateNormal := cBig.setIfNotSuperseded(bigKeyB, bSeq1, dppsCatalogEntry{
 		resp: &OpenAIModelsResponse{Body: []byte(`{"models":[{"slug":"old"}]}`)},
 	}, time.Now())
+	cBig.endFetchSeq(bigKeyB)
 	require.False(t, wroteLateNormal)
 	_, bFinalState := cBig.get(bigKeyB, time.Now())
 	require.Equal(t, dppsCatalogCacheMiss, bFinalState)
+
+	// (c) Distinct oversized keys must retire their nonresident sequence fences in endFetchSeq.
+	for i := 0; i < 20; i++ {
+		okKey := fmt.Sprintf("acct-oversized-distinct-%d", i)
+		okSeq := cBig.beginFetchSeq(okKey)
+		_, okWrote := cBig.setIfNotSuperseded(okKey, okSeq, dppsCatalogEntry{
+			resp: &OpenAIModelsResponse{Body: bigBody, ETag: fmt.Sprintf(`"big-%d"`, i)},
+		}, time.Now())
+		require.True(t, okWrote)
+		cBig.endFetchSeq(okKey)
+	}
+	cBig.mu.Lock()
+	require.Equal(t, 1, len(cBig.entries))
+	require.Equal(t, len(cBig.entries), len(cBig.keyFetchSeq))
+	require.Equal(t, len(cBig.entries), len(cBig.keyVersion))
+	require.Empty(t, cBig.inFlight)
+	cBig.mu.Unlock()
 }
