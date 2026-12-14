@@ -319,6 +319,9 @@ func (s *OpenAIGatewayService) shouldFailoverOpenAIUpstreamResponse(account *Acc
 	if isOpenAIContextWindowError(upstreamMsg, upstreamBody) {
 		return false
 	}
+	if isOpenAIInvalidPromptPolicyError(upstreamBody, upstreamMsg) {
+		return false
+	}
 	if isOpenAIHTTPUpstreamAccessStateError(statusCode, upstreamMsg, upstreamBody) {
 		return true
 	}
@@ -773,8 +776,8 @@ func (s *OpenAIGatewayService) handleErrorResponse(
 	// 兄弟路径早已这么做：handleCompatErrorResponse（ChatCompletions / Anthropic）
 	// 回真实状态码 + invalid_request_error + 真实 message；/v1/images 还额外透传
 	// code/param。原生 Responses 是唯一漏掉的一条。
-	if isOpenAIDeterministicClientError(resp.StatusCode) {
-		writeOpenAIUpstreamClientError(c, resp.StatusCode, body, upstreamMsg)
+	if isOpenAIDeterministicClientError(resp.StatusCode) || isOpenAIInvalidPromptPolicyError(body, upstreamMsg) {
+		writeOpenAIUpstreamClientError(c, http.StatusBadRequest, body, upstreamMsg)
 		if upstreamMsg == "" {
 			return nil, fmt.Errorf("upstream error: %d", resp.StatusCode)
 		}
@@ -963,9 +966,11 @@ func (s *OpenAIGatewayService) handleCompatErrorResponse(
 	MarkResponseCommitted(c)
 
 	// Map status code to error type and write response
+	clientStatus := resp.StatusCode
 	errType := "api_error"
 	switch {
-	case resp.StatusCode == 400:
+	case resp.StatusCode == 400 || isOpenAIInvalidPromptPolicyError(body, upstreamMsg):
+		clientStatus = http.StatusBadRequest
 		errType = "invalid_request_error"
 	case resp.StatusCode == 404:
 		errType = "not_found_error"
@@ -975,6 +980,6 @@ func (s *OpenAIGatewayService) handleCompatErrorResponse(
 		errType = "api_error"
 	}
 
-	writeError(c, resp.StatusCode, errType, upstreamMsg)
+	writeError(c, clientStatus, errType, upstreamMsg)
 	return nil, fmt.Errorf("upstream error: %d %s", resp.StatusCode, upstreamMsg)
 }

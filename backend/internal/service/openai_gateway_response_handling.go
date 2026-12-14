@@ -1842,6 +1842,9 @@ func (s *OpenAIGatewayService) handleSSEToJSON(resp *http.Response, c *gin.Conte
 		if failoverErr := s.nonStreamingTerminalFailureFailover(c, resp, account, false, terminalType, terminalPayload, msg, mappedModel); failoverErr != nil {
 			return nil, failoverErr
 		}
+		if isOpenAIInvalidPromptPolicyError(terminalPayload, msg) {
+			return nil, s.writeOpenAINonStreamingClientError(resp, c, account, terminalPayload, msg)
+		}
 		return nil, s.writeOpenAINonStreamingProtocolError(resp, c, msg)
 	}
 	finalResponse, ok := extractCodexFinalResponse(bodyText)
@@ -2070,6 +2073,51 @@ func sanitizeOpenAIResponseFailedEventForClient(payload []byte, eventType string
 		updated = next
 	}
 	return updated, !bytes.Equal(updated, payload)
+}
+
+func (s *OpenAIGatewayService) writeOpenAINonStreamingClientError(resp *http.Response, c *gin.Context, account *Account, payload []byte, message string) error {
+	message = sanitizeUpstreamErrorMessage(strings.TrimSpace(message))
+	if message == "" {
+		message = openAIUpstreamClientErrorFallbackMessage
+	}
+	platform := PlatformOpenAI
+	if account != nil && strings.TrimSpace(account.Platform) != "" {
+		platform = account.Platform
+	}
+	if status, errType, errMsg, matched := applyOpenAIStreamFailedErrorPassthroughRule(c, platform, payload, message); matched {
+		if errMsg == "" {
+			errMsg = message
+		}
+		setOpsUpstreamError(c, status, errMsg, "")
+		if openAICompactClientWantsStream(c) && StopOpenAICompactSSEKeepaliveCommitted(c) {
+			writeOpenAICompactSSEFailureMessage(c, status, errType, errMsg)
+			return fmt.Errorf("non-streaming openai client error (passthrough): %s", errMsg)
+		}
+		MarkResponseCommitted(c)
+		if resp != nil {
+			responseheaders.WriteFilteredHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
+		}
+		c.Writer.Header().Set("Content-Type", "application/json; charset=utf-8")
+		c.JSON(status, gin.H{
+			"error": gin.H{
+				"type":    errType,
+				"message": errMsg,
+			},
+		})
+		return fmt.Errorf("non-streaming openai client error (passthrough): %s", errMsg)
+	}
+	setOpsUpstreamError(c, http.StatusBadRequest, message, "")
+	if openAICompactClientWantsStream(c) && StopOpenAICompactSSEKeepaliveCommitted(c) {
+		writeOpenAICompactSSEFailureMessage(c, http.StatusBadRequest, openAIUpstreamClientErrorFallbackType, message)
+		return fmt.Errorf("non-streaming openai client error: %s", message)
+	}
+	MarkResponseCommitted(c)
+	if resp != nil {
+		responseheaders.WriteFilteredHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
+	}
+	c.Writer.Header().Set("Content-Type", "application/json; charset=utf-8")
+	writeOpenAIUpstreamClientError(c, http.StatusBadRequest, payload, message)
+	return fmt.Errorf("non-streaming openai client error: %s", message)
 }
 
 func (s *OpenAIGatewayService) writeOpenAINonStreamingProtocolError(resp *http.Response, c *gin.Context, message string) error {

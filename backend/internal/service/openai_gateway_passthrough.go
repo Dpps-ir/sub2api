@@ -743,6 +743,9 @@ func shouldFailoverOpenAIPassthroughResponse(account *Account, statusCode int, r
 	if isOpenAIContextWindowError("", responseBody) {
 		return false
 	}
+	if isOpenAIInvalidPromptPolicyError(responseBody, "") {
+		return false
+	}
 	if isOpenAIHTTPUpstreamAccessStateError(statusCode, "", responseBody) {
 		return true
 	}
@@ -956,6 +959,8 @@ func (s *OpenAIGatewayService) handleErrorResponsePassthrough(
 	// 脱敏后的上游消息，而不是抹成通用文案。
 	if isOpenAIContextWindowError(upstreamMsg, body) && upstreamMsg != "" {
 		writeOpenAIPassthroughErrorEnvelope(c, resp.StatusCode, resp.Header, upstreamMsg)
+	} else if isOpenAIInvalidPromptPolicyError(body, upstreamMsg) && upstreamMsg != "" {
+		writeOpenAIPassthroughErrorEnvelope(c, http.StatusBadRequest, resp.Header, upstreamMsg)
 	} else {
 		writeSanitizedOpenAIPassthroughError(c, resp.StatusCode, resp.Header)
 	}
@@ -1374,6 +1379,9 @@ func openAIStreamFailedEventSemanticStatus(payload []byte, message string) int {
 	if isOpenAIContextWindowError(message, payload) {
 		return http.StatusBadRequest
 	}
+	if isOpenAIInvalidPromptPolicyError(payload, message) {
+		return http.StatusBadRequest
+	}
 
 	code := openAIStreamFailedEventErrorCode(payload)
 	errType := strings.ToLower(strings.TrimSpace(gjson.GetBytes(payload, "response.error.type").String()))
@@ -1591,6 +1599,9 @@ func openAIStreamFailedEventShouldFailover(payload []byte, message string) bool 
 	if isOpenAIContextWindowError(message, payload) {
 		return false
 	}
+	if isOpenAIInvalidPromptPolicyError(payload, message) {
+		return false
+	}
 	if isOpenAIUpstreamAccessStateError(message, payload) {
 		return true
 	}
@@ -1641,6 +1652,9 @@ func openAIStreamErrorEventShouldFailover(payload []byte, message string) bool {
 		return false
 	}
 	if isOpenAIContextWindowError(message, payload) {
+		return false
+	}
+	if isOpenAIInvalidPromptPolicyError(payload, message) {
 		return false
 	}
 	if isOpenAIUpstreamAccessStateError(message, payload) {
@@ -2436,6 +2450,9 @@ func (s *OpenAIGatewayService) handlePassthroughSSEToJSON(resp *http.Response, c
 		}
 		if failoverErr := s.nonStreamingTerminalFailureFailover(c, resp, account, true, terminalType, terminalPayload, msg, mappedModel); failoverErr != nil {
 			return nil, failoverErr
+		}
+		if isOpenAIInvalidPromptPolicyError(terminalPayload, msg) {
+			return nil, s.writeOpenAINonStreamingClientError(resp, c, account, terminalPayload, msg)
 		}
 		return nil, s.writeOpenAINonStreamingProtocolError(resp, c, msg)
 	}

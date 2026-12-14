@@ -1,6 +1,7 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -354,6 +355,308 @@ func TestWriteOpenAIUpstreamClientError_PayloadShape(t *testing.T) {
 				require.Equal(t, tc.wantParam, gjson.Get(body, "error.param").String())
 			}
 			require.NotContains(t, body, "secret123", "原始 body 里的敏感串不得泄漏")
+		})
+	}
+}
+
+const openAIInvalidPromptPolicyMsg = "Invalid prompt: your prompt was flagged as potentially violating our usage policy. Please try again with a different prompt: https://platform.openai.com/docs/guides/reasoning#advice-on-prompting"
+
+func openAIInvalidPromptFailedSSE() string {
+	return strings.Join([]string{
+		`data: {"type":"response.created","response":{"id":"resp_policy","model":"gpt-5.5","status":"in_progress","output":[]}}`,
+		"",
+		`event: response.failed`,
+		`data: {"type":"response.failed","response":{"id":"resp_policy","object":"response","model":"gpt-5.5","status":"failed","output":[],"error":{"code":"invalid_prompt","message":"` + openAIInvalidPromptPolicyMsg + `"}}}`,
+		"",
+	}, "\n")
+}
+
+func TestIsOpenAIInvalidPromptPolicyError(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+		msg  string
+		want bool
+	}{
+		{
+			name: "response_error_code_invalid_prompt",
+			body: `{"type":"response.failed","response":{"error":{"code":"invalid_prompt","message":"blocked"}}}`,
+			want: true,
+		},
+		{
+			name: "top_level_error_code_invalid_prompt",
+			body: `{"error":{"code":"invalid_prompt","message":"blocked"}}`,
+			want: true,
+		},
+		{
+			name: "usage_policy_message_without_code",
+			body: `{"type":"response.failed","response":{"error":{"code":"upstream_error","message":"` + openAIInvalidPromptPolicyMsg + `"}}}`,
+			want: true,
+		},
+		{
+			name: "echoed_prompt_in_other_json_field_not_spoofed",
+			body: `{"error":{"message":"temporary upstream failure"},"echo":"` + openAIInvalidPromptPolicyMsg + `"}`,
+			msg:  "temporary upstream failure",
+			want: false,
+		},
+		{
+			name: "context_window_not_matched",
+			body: `{"type":"response.failed","response":{"error":{"code":"context_length_exceeded","message":"input exceeds the context window"}}}`,
+			msg:  "input exceeds the context window",
+			want: false,
+		},
+		{
+			name: "generic_content_policy_without_invalid_prompt_keeps_existing_contract",
+			body: `{"type":"response.failed","error":{"type":"content_policy_violation","message":"blocked by our content policy"}}`,
+			msg:  "blocked by our content policy",
+			want: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, isOpenAIInvalidPromptPolicyError([]byte(tc.body), tc.msg))
+		})
+	}
+}
+
+func TestOpenAIInvalidPromptPolicyError_NonStreamingSSEToJSON_Returns400(t *testing.T) {
+	payload := []byte(`{"type":"response.failed","response":{"id":"resp_policy","object":"response","model":"gpt-5.5","status":"failed","output":[],"error":{"code":"invalid_prompt","message":"` + openAIInvalidPromptPolicyMsg + `"}}}`)
+	require.Equal(t, http.StatusBadRequest, openAIStreamFailedEventSemanticStatus(payload, openAIInvalidPromptPolicyMsg))
+	require.False(t, openAIStreamFailedEventShouldFailover(payload, openAIInvalidPromptPolicyMsg))
+
+	sseBody := []byte(openAIInvalidPromptFailedSSE())
+	for _, tc := range []struct {
+		name string
+		run  func(*OpenAIGatewayService, *http.Response, *gin.Context, *Account, []byte) error
+	}{
+		{
+			name: "native_sse_to_json",
+			run: func(svc *OpenAIGatewayService, resp *http.Response, c *gin.Context, account *Account, body []byte) error {
+				_, err := svc.handleSSEToJSON(resp, c, account, body, "gpt-5.5", "gpt-5.5")
+				return err
+			},
+		},
+		{
+			name: "passthrough_sse_to_json",
+			run: func(svc *OpenAIGatewayService, resp *http.Response, c *gin.Context, account *Account, body []byte) error {
+				_, err := svc.handlePassthroughSSEToJSON(resp, c, account, body, "gpt-5.5", "gpt-5.5")
+				return err
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, rec := newOpenAIUpstreamErrorTestContext(t)
+			svc := &OpenAIGatewayService{cfg: &config.Config{}}
+			resp := &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+			}
+
+			err := tc.run(svc, resp, c, newOpenAIUpstreamErrorTestAccount(), sseBody)
+			require.Error(t, err)
+			var failoverErr *UpstreamFailoverError
+			require.False(t, errors.As(err, &failoverErr), "invalid_prompt policy error must not fail over")
+			require.Equal(t, http.StatusBadRequest, rec.Code)
+			require.Contains(t, rec.Header().Get("Content-Type"), "application/json")
+			require.Equal(t, "invalid_request_error", gjson.Get(rec.Body.String(), "error.type").String())
+			require.Equal(t, "invalid_prompt", gjson.Get(rec.Body.String(), "error.code").String())
+			require.Equal(t, openAIInvalidPromptPolicyMsg, gjson.Get(rec.Body.String(), "error.message").String())
+		})
+	}
+}
+
+func openAIInvalidPromptFailedSSEOnly() string {
+	return strings.Join([]string{
+		`event: response.failed`,
+		`data: {"type":"response.failed","response":{"id":"resp_policy","object":"response","model":"gpt-5.5","status":"failed","output":[],"error":{"code":"invalid_prompt","message":"` + openAIInvalidPromptPolicyMsg + `"}}}`,
+		"",
+	}, "\n")
+}
+
+func TestOpenAIInvalidPromptPolicyError_ChatCompletionsAndAnthropic_Return400(t *testing.T) {
+	oauthAccount := func() *Account {
+		return &Account{
+			ID:          1,
+			Name:        "openai-oauth",
+			Platform:    PlatformOpenAI,
+			Type:        AccountTypeOAuth,
+			Concurrency: 1,
+			Credentials: map[string]any{
+				"access_token":       "oauth-token",
+				"chatgpt_account_id": "chatgpt-acc",
+			},
+		}
+	}
+
+	t.Run("chat_completions_buffered", func(t *testing.T) {
+		gin.SetMode(gin.TestMode)
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		reqBody := []byte(`{"model":"gpt-5.5","messages":[{"role":"user","content":"hi"}],"stream":false}`)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(reqBody))
+		c.Request.Header.Set("Content-Type", "application/json")
+
+		upstream := &httpUpstreamRecorder{resp: &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"text/event-stream"}, "x-request-id": []string{"rid_policy_chat_buf"}},
+			Body:       io.NopCloser(strings.NewReader(openAIInvalidPromptFailedSSE())),
+		}}
+		svc := &OpenAIGatewayService{httpUpstream: upstream}
+
+		_, err := svc.ForwardAsChatCompletions(context.Background(), c, oauthAccount(), reqBody, "", "gpt-5.5")
+		require.Error(t, err)
+		var failoverErr *UpstreamFailoverError
+		require.False(t, errors.As(err, &failoverErr))
+		require.Equal(t, http.StatusBadRequest, rec.Code)
+		require.Equal(t, "invalid_request_error", gjson.Get(rec.Body.String(), "error.type").String())
+		require.Equal(t, openAIInvalidPromptPolicyMsg, gjson.Get(rec.Body.String(), "error.message").String())
+	})
+
+	t.Run("chat_completions_stream_before_headers", func(t *testing.T) {
+		gin.SetMode(gin.TestMode)
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		reqBody := []byte(`{"model":"gpt-5.5","messages":[{"role":"user","content":"` + strings.Repeat("large prompt ", 6000) + `"}],"stream":true}`)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(reqBody))
+		c.Request.Header.Set("Content-Type", "application/json")
+
+		upstream := &httpUpstreamRecorder{resp: &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"text/event-stream"}, "x-request-id": []string{"rid_policy_chat_stream"}},
+			Body:       io.NopCloser(strings.NewReader(openAIInvalidPromptFailedSSE())),
+		}}
+		svc := &OpenAIGatewayService{httpUpstream: upstream}
+
+		_, err := svc.ForwardAsChatCompletions(context.Background(), c, oauthAccount(), reqBody, "", "gpt-5.5")
+		require.Error(t, err)
+		var failoverErr *UpstreamFailoverError
+		require.False(t, errors.As(err, &failoverErr))
+		require.Equal(t, http.StatusBadRequest, rec.Code)
+		require.Contains(t, rec.Header().Get("Content-Type"), "application/json")
+		require.Equal(t, "invalid_request_error", gjson.Get(rec.Body.String(), "error.type").String())
+		require.Equal(t, openAIInvalidPromptPolicyMsg, gjson.Get(rec.Body.String(), "error.message").String())
+	})
+
+	t.Run("chat_completions_stream_after_prelude_uses_invalid_request_error", func(t *testing.T) {
+		gin.SetMode(gin.TestMode)
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		reqBody := []byte(`{"model":"gpt-5.5","messages":[{"role":"user","content":"hi"}],"stream":true}`)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(reqBody))
+		c.Request.Header.Set("Content-Type", "application/json")
+
+		upstream := &httpUpstreamRecorder{resp: &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"text/event-stream"}, "x-request-id": []string{"rid_policy_chat_sse"}},
+			Body:       io.NopCloser(strings.NewReader(openAIInvalidPromptFailedSSE())),
+		}}
+		svc := &OpenAIGatewayService{httpUpstream: upstream}
+
+		_, err := svc.ForwardAsChatCompletions(context.Background(), c, oauthAccount(), reqBody, "", "gpt-5.5")
+		require.Error(t, err)
+		var failoverErr *UpstreamFailoverError
+		require.False(t, errors.As(err, &failoverErr))
+		require.Equal(t, http.StatusOK, rec.Code)
+		require.Contains(t, rec.Body.String(), `"type":"invalid_request_error"`)
+		require.Contains(t, rec.Body.String(), openAIInvalidPromptPolicyMsg)
+	})
+
+	t.Run("anthropic_messages_buffered", func(t *testing.T) {
+		gin.SetMode(gin.TestMode)
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		reqBody := []byte(`{"model":"gpt-5.5","max_tokens":128,"messages":[{"role":"user","content":"hi"}],"stream":false}`)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", bytes.NewReader(reqBody))
+		c.Request.Header.Set("Content-Type", "application/json")
+
+		upstream := &httpUpstreamRecorder{resp: &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"text/event-stream"}, "x-request-id": []string{"rid_policy_msg_buf"}},
+			Body:       io.NopCloser(strings.NewReader(openAIInvalidPromptFailedSSE())),
+		}}
+		svc := &OpenAIGatewayService{httpUpstream: upstream}
+
+		_, err := svc.ForwardAsAnthropic(context.Background(), c, oauthAccount(), reqBody, "", "gpt-5.5")
+		require.Error(t, err)
+		var failoverErr *UpstreamFailoverError
+		require.False(t, errors.As(err, &failoverErr))
+		require.Equal(t, http.StatusBadRequest, rec.Code)
+		require.Equal(t, "invalid_request_error", gjson.Get(rec.Body.String(), "error.type").String())
+		require.Equal(t, openAIInvalidPromptPolicyMsg, gjson.Get(rec.Body.String(), "error.message").String())
+	})
+
+	t.Run("anthropic_messages_stream_before_prelude", func(t *testing.T) {
+		gin.SetMode(gin.TestMode)
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		reqBody := []byte(`{"model":"gpt-5.5","max_tokens":128,"messages":[{"role":"user","content":"hi"}],"stream":true}`)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", bytes.NewReader(reqBody))
+		c.Request.Header.Set("Content-Type", "application/json")
+
+		upstream := &httpUpstreamRecorder{resp: &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"text/event-stream"}, "x-request-id": []string{"rid_policy_msg_stream"}},
+			Body:       io.NopCloser(strings.NewReader(openAIInvalidPromptFailedSSEOnly())),
+		}}
+		svc := &OpenAIGatewayService{httpUpstream: upstream}
+
+		_, err := svc.ForwardAsAnthropic(context.Background(), c, oauthAccount(), reqBody, "", "gpt-5.5")
+		require.Error(t, err)
+		var failoverErr *UpstreamFailoverError
+		require.False(t, errors.As(err, &failoverErr))
+		require.Equal(t, http.StatusBadRequest, rec.Code)
+		require.Equal(t, "invalid_request_error", gjson.Get(rec.Body.String(), "error.type").String())
+		require.Equal(t, openAIInvalidPromptPolicyMsg, gjson.Get(rec.Body.String(), "error.message").String())
+	})
+
+	t.Run("anthropic_messages_stream_after_prelude_uses_invalid_request_error", func(t *testing.T) {
+		gin.SetMode(gin.TestMode)
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		reqBody := []byte(`{"model":"gpt-5.5","max_tokens":128,"messages":[{"role":"user","content":"hi"}],"stream":true}`)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", bytes.NewReader(reqBody))
+		c.Request.Header.Set("Content-Type", "application/json")
+
+		upstream := &httpUpstreamRecorder{resp: &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"text/event-stream"}, "x-request-id": []string{"rid_policy_msg_sse"}},
+			Body:       io.NopCloser(strings.NewReader(openAIInvalidPromptFailedSSE())),
+		}}
+		svc := &OpenAIGatewayService{httpUpstream: upstream}
+
+		_, err := svc.ForwardAsAnthropic(context.Background(), c, oauthAccount(), reqBody, "", "gpt-5.5")
+		require.Error(t, err)
+		var failoverErr *UpstreamFailoverError
+		require.False(t, errors.As(err, &failoverErr))
+		require.Equal(t, http.StatusOK, rec.Code)
+		require.Contains(t, rec.Body.String(), `"type":"invalid_request_error"`)
+		require.Contains(t, rec.Body.String(), openAIInvalidPromptPolicyMsg)
+	})
+}
+
+func TestOpenAIInvalidPromptPolicyError_HTTP400AndWrapped502_Return400WithoutFailover(t *testing.T) {
+	body := `{"error":{"code":"invalid_prompt","message":"` + openAIInvalidPromptPolicyMsg + `"}}`
+	svc := &OpenAIGatewayService{cfg: &config.Config{}}
+	account := newOpenAIUpstreamErrorTestAccount()
+
+	for _, upstreamStatus := range []int{http.StatusBadRequest, http.StatusBadGateway} {
+		t.Run(http.StatusText(upstreamStatus), func(t *testing.T) {
+			require.False(t, svc.shouldFailoverOpenAIUpstreamResponse(account, upstreamStatus, openAIInvalidPromptPolicyMsg, []byte(body)))
+
+			c, rec := newOpenAIUpstreamErrorTestContext(t)
+			_, err := svc.handleErrorResponse(
+				context.Background(),
+				newOpenAIUpstreamErrorResponse(upstreamStatus, body),
+				c, account, nil,
+			)
+			require.Error(t, err)
+			var failoverErr *UpstreamFailoverError
+			require.False(t, errors.As(err, &failoverErr))
+			require.Equal(t, http.StatusBadRequest, rec.Code)
+			require.Equal(t, "invalid_request_error", gjson.Get(rec.Body.String(), "error.type").String())
+			require.Equal(t, "invalid_prompt", gjson.Get(rec.Body.String(), "error.code").String())
+			require.Equal(t, openAIInvalidPromptPolicyMsg, gjson.Get(rec.Body.String(), "error.message").String())
 		})
 	}
 }

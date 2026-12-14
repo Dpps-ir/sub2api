@@ -770,6 +770,10 @@ func (s *OpenAIGatewayService) handleChatBufferedStreamingResponse(
 			writeChatCompletionsError(c, status, errType, errMsg)
 			return nil, fmt.Errorf("upstream response failed (passthrough): %s", errMsg)
 		}
+		if isOpenAIInvalidPromptPolicyError(payload, message) {
+			writeChatCompletionsError(c, http.StatusBadRequest, "invalid_request_error", message)
+			return nil, fmt.Errorf("upstream response failed: %s", message)
+		}
 		writeChatCompletionsError(c, http.StatusBadGateway, "upstream_error", message)
 		return nil, fmt.Errorf("upstream response failed: %s", message)
 	}
@@ -1020,6 +1024,9 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 			s.handleOpenAIStreamTerminalAccountSideEffects(c, account, payloadBytes, message, resp.Header, upstreamModel)
 			message = s.recordOpenAIStreamUpstreamError(c, account, false, requestID, "http_error", payloadBytes, message)
 			defaultStatus, defaultErrType, defaultMsg := http.StatusBadGateway, "upstream_error", message
+			if isOpenAIInvalidPromptPolicyError(payloadBytes, message) {
+				defaultStatus, defaultErrType = http.StatusBadRequest, "invalid_request_error"
+			}
 			// 统一走语义状态推断 + body 归一化（与 /v1/responses 路径一致），
 			// 使按错误码配置的透传规则可命中。
 			if status, errType, errMsg, matched := applyOpenAIStreamFailedErrorPassthroughRule(
