@@ -159,17 +159,19 @@ func TestMessagesRawEffortValidation(t *testing.T) {
 		deny bool
 	}{
 		{body: `{"output_config":{"effort":"high"},"thinking":{"type":"disabled"}}`},
-		{body: `{"output_config":{"effort":"none"},"thinking":{"type":"disabled"}}`, deny: true},
-		{body: `{"reasoning_effort":"none"}`, deny: true},
-		{body: `{"reasoning":{"effort":"minimal"}}`, deny: true},
-		{body: `{"model":"gpt-6.1-sol-none"}`, deny: true},
-		{body: `{"model":"gpt-6.1-sol_none"}`, deny: true},
-		{body: `{"model":"gpt-6.1-sol_minimal"}`, deny: true},
+		{body: `{"output_config":{"effort":"none"},"thinking":{"type":"disabled"}}`},
+		{body: `{"reasoning_effort":"none"}`},
+		{body: `{"reasoning":{"effort":"minimal"}}`},
+		{body: `{"model":"gpt-6.1-sol-none"}`},
+		{body: `{"model":"gpt-6.1-sol_none"}`},
+		{body: `{"model":"gpt-6.1-sol_minimal"}`},
+		{body: `{"model":"gpt-6.1-sol-ultra"}`, deny: true},
+		{body: `{"model":"gpt-6.1-sol","output_config":{"effort":"ultra"}}`, deny: true},
 		{body: `{"model":"gpt-6.1-sol_low","output_config":{"effort":"low"}}`},
 		{body: `{"model":"gpt-6.1-sol","output_config":{"effort":"high"}}`},
 	} {
 		require.Equal(t, test.deny, validateGPT61RawEffort([]byte(test.body), "gpt-6.1-sol") != nil, test.body)
-		require.NoError(t, validateGPT61RawEffort([]byte(test.body), "gpt-6-sol"))
+		require.Equal(t, test.deny, validateGPT61RawEffort([]byte(test.body), "gpt-6-sol") != nil, test.body)
 	}
 }
 

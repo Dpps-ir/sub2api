@@ -2888,7 +2888,9 @@ func validateGPT61CompatRequest(body []byte, model string) error {
 }
 
 func validateGPT61RawEffort(body []byte, model string) error {
-	if err := dppsValidateFutureGPT6PlusRawRequest(body, model); err != nil { return err } // DPPS hook
+	if err := dppsValidateFutureGPT6PlusRawRequest(body, model); err != nil {
+		return err
+	} // DPPS hook
 	if !openai.IsGPT61SolModelSpelling(model) && !openai.IsGPT61TerraModelSpelling(model) && openai.GPT62ModelID(model) == "" {
 		return nil
 	}

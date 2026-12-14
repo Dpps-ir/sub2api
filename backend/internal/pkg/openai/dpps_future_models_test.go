@@ -26,9 +26,10 @@ func TestDppsFutureGPT6PlusBaseID(t *testing.T) {
 		{"gpt-7-ultra-2026-04-01", ""},
 		{"gpt-7-nova-ultra", ""},
 		{"gpt-7-persistent", ""},
-		{"gpt-6.3-astra-none", ""},
-		{"gpt-6.3-astra-none-2026-04-01", ""},
-		{"gpt-6.3-sol-minimal", ""},
+		{"gpt-6.3-astra-none", "gpt-6.3-astra"},
+		{"gpt-6.3-astra-minimal", "gpt-6.3-astra"},
+		{"gpt-6.3-astra-none-2026-04-01", "gpt-6.3-astra"},
+		{"gpt-6.3-sol-minimal", "gpt-6.3-sol"},
 		{"gpt-6.3-terra-astra", ""},
 		{"gpt-6.3-terra-astra-none", ""},
 		{"gpt-6.3-astra-terra", ""},
@@ -83,12 +84,12 @@ func TestDppsFutureGPT6PlusInstructionsAndEffort(t *testing.T) {
 	require.Contains(t, DppsFutureGPT6PlusBaseInstructions("gpt-7-sol"), "GPT-6")
 	require.Empty(t, DppsFutureGPT6PlusBaseInstructions("gpt-6.2-astra"))
 
-	// Astra & Sol reject none/minimal both explicitly and as simple/compound suffixes.
-	require.Error(t, DppsValidateFutureGPT6PlusReasoningEffort("gpt-6.3-astra", "none"))
-	require.Error(t, DppsValidateFutureGPT6PlusReasoningEffort("gpt-6.3-astra", "minimal"))
-	require.Error(t, DppsValidateFutureGPT6PlusReasoningEffort("gpt-6.3-astra-none", ""))
-	require.Error(t, DppsValidateFutureGPT6PlusReasoningEffort("gpt-6.3-astra-none-2026-04-01", ""))
-	require.Error(t, DppsValidateFutureGPT6PlusReasoningEffort("gpt-6.3-sol-minimal", ""))
+	// Valid levels including none, minimal, and G-16 max succeed across families; malformed compound tokens remain invalid.
+	require.NoError(t, DppsValidateFutureGPT6PlusReasoningEffort("gpt-6.3-astra", "none"))
+	require.NoError(t, DppsValidateFutureGPT6PlusReasoningEffort("gpt-6.3-astra", "minimal"))
+	require.NoError(t, DppsValidateFutureGPT6PlusReasoningEffort("gpt-6.3-astra-none", ""))
+	require.NoError(t, DppsValidateFutureGPT6PlusReasoningEffort("gpt-6.3-astra-none-2026-04-01", ""))
+	require.NoError(t, DppsValidateFutureGPT6PlusReasoningEffort("gpt-6.3-sol-minimal", ""))
 	require.Error(t, DppsValidateFutureGPT6PlusReasoningEffort("gpt-6.3-astra-none-foo", ""))
 	require.Error(t, DppsValidateFutureGPT6PlusReasoningEffort("gpt-6.3-none-astra", ""))
 	require.Error(t, DppsValidateFutureGPT6PlusReasoningEffort("gpt-6.3-sol-minimal-preview", ""))
@@ -124,9 +125,10 @@ func TestDppsFutureGPT6PlusInstructionsAndEffort(t *testing.T) {
 	require.NoError(t, DppsValidateFutureGPT6PlusReasoningEffort("gpt-6.4-luna", "none"))
 	require.NoError(t, DppsValidateFutureGPT6PlusReasoningEffort("gpt-6.4-luna", "minimal"))
 	require.NoError(t, DppsValidateFutureGPT6PlusRawEffort("gpt-6.3-astra-max", "gpt-6.3-astra", "max"))
+	require.NoError(t, DppsValidateFutureGPT6PlusRawEffort("gpt-6.3-astra-none", "gpt-6.3-astra", "none"))
+	require.NoError(t, DppsValidateFutureGPT6PlusRawEffort("gpt-6.3-astra-none-2026-04-01", "gpt-6.3-astra", ""))
 	require.Error(t, DppsValidateFutureGPT6PlusRawEffort("gpt-6.3-astra-ultra", "gpt-6.3-astra", ""))
 	require.Error(t, DppsValidateFutureGPT6PlusRawEffort("gpt-6.3-astra-ultra-2026-04-01", "gpt-6.3-astra", ""))
-	require.Error(t, DppsValidateFutureGPT6PlusRawEffort("gpt-6.3-astra-none-2026-04-01", "gpt-6.3-astra", ""))
 	require.Error(t, DppsValidateFutureGPT6PlusRawEffort("gpt-6.3-terra-astra-none", "gpt-6.3-terra-astra", ""))
 	require.Error(t, DppsValidateFutureGPT6PlusRawEffort("gpt-6.3-astra-codex-auto-none", "gpt-6.3-astra", ""))
 	require.Error(t, DppsValidateFutureGPT6PlusReasoningEffort("gpt-6.3-astra-codex-auto-none", ""))
@@ -155,7 +157,7 @@ func TestDppsFutureGPT6PlusInstructionsAndEffort(t *testing.T) {
 		require.Error(t, DppsValidateFutureGPT6PlusRawEffort(badAlias, "", "high"), badAlias)
 	}
 	require.NoError(t, DppsValidateFutureGPT6PlusReasoningEffort("gpt-6.3-astra_preview", "high"))
-	require.Error(t, DppsValidateFutureGPT6PlusReasoningEffort("gpt-6.3-astra_preview", "none"))
+	require.NoError(t, DppsValidateFutureGPT6PlusReasoningEffort("gpt-6.3-astra_preview", "none"))
 	require.NoError(t, DppsValidateFutureGPT6PlusReasoningEffort("gpt-7-astral", "none"))
 	require.NoError(t, DppsValidateFutureGPT6PlusReasoningEffort("gpt_image_1", "high"))
 
@@ -214,12 +216,16 @@ func TestDppsFutureGPT6PlusInstructionsAndEffort(t *testing.T) {
 	require.Error(t, DppsValidateFutureGPT6PlusRawEffort("gpt-7-nova-", "gpt-7-nova", "high"))
 	require.NoError(t, DppsValidateFutureGPT6PlusRawEffort("gpt-7_nova", "gpt-7-nova", "high"))
 	require.NoError(t, DppsValidateFutureGPT6PlusRawEffort("gpt-6.2_astra", "gpt-6.2-astra", "high"))
-	require.Error(t, DppsValidateFutureGPT6PlusRawEffort("gpt-6.2_astra", "gpt-6.2-astra", "none"))
-	require.Error(t, DppsValidateFutureGPT6PlusRawEffort("gpt-6.2_astra", "gpt-6.2-astra", "minimal"))
+	require.NoError(t, DppsValidateFutureGPT6PlusRawEffort("gpt-6.2_astra", "gpt-6.2-astra", "none"))
+	require.NoError(t, DppsValidateFutureGPT6PlusRawEffort("gpt-6.2_astra", "gpt-6.2-astra", "minimal"))
 	require.Equal(t, "gpt-6.3-astra", DppsFutureGPT6PlusBaseID("gpt-6.3_astra"))
 	require.NoError(t, DppsValidateFutureGPT6PlusReasoningEffort("gpt-6.3_astra", "high"))
 	require.NoError(t, DppsValidateFutureGPT6PlusRawEffort("gpt-6.3_astra", "gpt-6.3-astra", "high"))
-	for _, disallowedEff := range []string{"none", "minimal", "ultra", "persistent"} {
+	for _, allowedEff := range []string{"none", "minimal"} {
+		require.NoError(t, DppsValidateFutureGPT6PlusReasoningEffort("gpt-6.3_astra", allowedEff), allowedEff)
+		require.NoError(t, DppsValidateFutureGPT6PlusRawEffort("gpt-6.3_astra", "gpt-6.3-astra", allowedEff), allowedEff)
+	}
+	for _, disallowedEff := range []string{"ultra", "persistent"} {
 		require.Error(t, DppsValidateFutureGPT6PlusReasoningEffort("gpt-6.3_astra", disallowedEff), disallowedEff)
 		require.Error(t, DppsValidateFutureGPT6PlusRawEffort("gpt-6.3_astra", "gpt-6.3-astra", disallowedEff), disallowedEff)
 	}
@@ -253,16 +259,16 @@ func TestDppsFutureGPT6PlusInstructionsAndEffort(t *testing.T) {
 	require.Equal(t, "gpt-6.3-astra", baseDate)
 	require.Equal(t, "max", effDate)
 
-	for _, badSixZero := range []string{"gpt-6-astra-minimal", "gpt-6-astra-none", "gpt-6.0-astra-minimal", "gpt-6-sol-minimal"} {
-		require.Error(t, DppsValidateFutureGPT6PlusRawEffort(badSixZero, "gpt-7-nova", "high"), badSixZero)
-		require.Error(t, DppsValidateFutureGPT6PlusRawEffort(badSixZero, "gpt-6-sol", "high"), badSixZero)
+	for _, okSixZero := range []string{"gpt-6-astra-minimal", "gpt-6-astra-none", "gpt-6.0-astra-minimal", "gpt-6-sol-minimal"} {
+		require.NoError(t, DppsValidateFutureGPT6PlusRawEffort(okSixZero, "gpt-7-nova", "high"), okSixZero)
+		require.NoError(t, DppsValidateFutureGPT6PlusRawEffort(okSixZero, "gpt-6-sol", "high"), okSixZero)
 	}
-	require.Error(t, DppsValidateFutureGPT6PlusRawEffort("gpt-6.1-sol-none", "gpt-7-nova", "high"))
-	require.Error(t, DppsValidateFutureGPT6PlusRawEffort("gpt-6.1-sol-none", "gpt-6.1-terra", "high"))
-	require.Error(t, DppsValidateFutureGPT6PlusRawEffort("gpt-6.1-sol-none", "gpt-6-sol", ""))
-	require.Error(t, DppsValidateFutureGPT6PlusRawEffort("gpt-6.1-sol", "gpt-6-sol", "minimal"))
+	require.NoError(t, DppsValidateFutureGPT6PlusRawEffort("gpt-6.1-sol-none", "gpt-7-nova", "high"))
+	require.NoError(t, DppsValidateFutureGPT6PlusRawEffort("gpt-6.1-sol-none", "gpt-6.1-terra", "high"))
+	require.NoError(t, DppsValidateFutureGPT6PlusRawEffort("gpt-6.1-sol-none", "gpt-6-sol", ""))
+	require.NoError(t, DppsValidateFutureGPT6PlusRawEffort("gpt-6.1-sol", "gpt-6-sol", "minimal"))
 	require.NoError(t, DppsValidateFutureGPT6PlusRawEffort("gpt-6-sol", "gpt-6-sol", "minimal"))
-	require.Error(t, DppsValidateFutureGPT6PlusRawEffort("gpt-6.1-terra-minimal", "gpt-7-nova", "high"))
+	require.NoError(t, DppsValidateFutureGPT6PlusRawEffort("gpt-6.1-terra-minimal", "gpt-7-nova", "high"))
 	require.NoError(t, DppsValidateFutureGPT6PlusRawEffort("gpt-6-sol-none", "gpt-6-sol", "high"))
 
 	// Round-9 Finding 8 (G-04): validation errors never echo request-derived labels or values.
@@ -270,7 +276,7 @@ func TestDppsFutureGPT6PlusInstructionsAndEffort(t *testing.T) {
 		"gpt-6.3-opaqueval-ultra",
 		"gpt-6.3-opaqueval.bad",
 		"gpt-6.3-terra-astra-opaqueval",
-		"gpt-6.3-astra-opaqueval-none",
+		"gpt-6.3-astra-opaqueval-ultra",
 	} {
 		verr := DppsValidateFutureGPT6PlusReasoningEffort(secretSample, "high")
 		require.Error(t, verr, secretSample)
@@ -280,41 +286,40 @@ func TestDppsFutureGPT6PlusInstructionsAndEffort(t *testing.T) {
 	require.Error(t, effErr)
 	require.NotContains(t, effErr.Error(), "opaqueval")
 
-	// Round-10 Finding 6 & 7 (G-16): strict approved 6.0 Sol table + shared suffix/effort checks + date/effort fixtures.
-	for _, badSol := range []string{"gpt-6-preview-sol-none", "gpt-6.0-sol-none", "gpt-6-preview-sol-minimal", "gpt-6-sol-minimal"} {
-		require.Error(t, DppsValidateFutureGPT6PlusReasoningEffort(badSol, "high"), badSol)
-		require.Error(t, DppsValidateFutureGPT6PlusRawEffort(badSol, "gpt-6-sol", "high"), badSol)
+	// None/minimal efforts pass through verbatim across 6.x families; ultra/persistent remain locked.
+	for _, okSol := range []string{"gpt-6-preview-sol-none", "gpt-6.0-sol-none", "gpt-6-preview-sol-minimal", "gpt-6-sol-minimal"} {
+		require.NoError(t, DppsValidateFutureGPT6PlusReasoningEffort(okSol, "high"), okSol)
+		require.NoError(t, DppsValidateFutureGPT6PlusRawEffort(okSol, "gpt-6-sol", "high"), okSol)
 	}
-	for _, badEff := range []string{"none", "minimal"} {
-		require.Error(t, DppsValidateFutureGPT6PlusReasoningEffort("gpt-6-preview-sol", badEff), badEff)
-		require.Error(t, DppsValidateFutureGPT6PlusRawEffort("gpt-6-preview-sol", "gpt-6-sol", badEff), badEff)
-		require.Error(t, DppsValidateFutureGPT6PlusReasoningEffort("gpt-6-astra", badEff), badEff)
-		require.Error(t, DppsValidateFutureGPT6PlusReasoningEffort("gpt-6.1-sol", badEff), badEff)
+	for _, eff := range []string{"none", "minimal"} {
+		require.NoError(t, DppsValidateFutureGPT6PlusReasoningEffort("gpt-6-preview-sol", eff), eff)
+		require.NoError(t, DppsValidateFutureGPT6PlusRawEffort("gpt-6-preview-sol", "gpt-6-sol", eff), eff)
+		require.NoError(t, DppsValidateFutureGPT6PlusReasoningEffort("gpt-6-astra", eff), eff)
+		require.NoError(t, DppsValidateFutureGPT6PlusReasoningEffort("gpt-6.1-sol", eff), eff)
 	}
 	require.NoError(t, DppsValidateFutureGPT6PlusReasoningEffort("gpt-6-sol", "none"))
 	require.NoError(t, DppsValidateFutureGPT6PlusReasoningEffort("gpt-6-sol", "minimal"))
 	require.NoError(t, DppsValidateFutureGPT6PlusRawEffort("gpt-6-sol", "gpt-6-sol", "minimal"))
-	require.Error(t, DppsValidateFutureGPT6PlusRawEffort("gpt-6.1-sol", "gpt-6-sol", "minimal"))
+	require.NoError(t, DppsValidateFutureGPT6PlusRawEffort("gpt-6.1-sol", "gpt-6-sol", "minimal"))
 	require.NoError(t, DppsValidateFutureGPT6PlusRawEffort("gpt-6-sol-none", "gpt-6-sol", "high"))
-	require.Error(t, DppsValidateFutureGPT6PlusRawEffort("gpt-6.1-sol-none", "gpt-6-sol", ""))
+	require.NoError(t, DppsValidateFutureGPT6PlusRawEffort("gpt-6.1-sol-none", "gpt-6-sol", ""))
 	for _, ultraOrLocked := range []string{"ultra", "persistent"} {
 		require.Error(t, DppsValidateFutureGPT6PlusRawEffort("gpt-6-sol", "gpt-6-sol", ultraOrLocked))
 	}
 	for _, target := range []string{"gpt-6.1-sol", "gpt-6.2-sol", "gpt-6.3-sol", "gpt-6.3-astra"} {
-		for _, badEff := range []string{"none", "minimal"} {
-			require.Error(t, DppsValidateFutureGPT6PlusRawEffort("my-alias", target, badEff), target+":"+badEff)
+		for _, eff := range []string{"none", "minimal"} {
+			require.NoError(t, DppsValidateFutureGPT6PlusRawEffort("my-alias", target, eff), target+":"+eff)
 		}
 	}
 	require.NoError(t, DppsValidateFutureGPT6PlusRawEffort("my-alias", "gpt-6.1-terra", "none"))
-	require.Error(t, DppsValidateFutureGPT6PlusRawEffort("my-alias", "gpt-6.1-terra", "minimal"))
-	for _, badEff := range []string{"none", "minimal"} {
-		require.Error(t, DppsValidateFutureGPT6PlusRawEffort("my-alias", "gpt-6.2-terra", badEff), "gpt-6.2-terra:"+badEff)
+	require.NoError(t, DppsValidateFutureGPT6PlusRawEffort("my-alias", "gpt-6.1-terra", "minimal"))
+	for _, eff := range []string{"none", "minimal"} {
+		require.NoError(t, DppsValidateFutureGPT6PlusRawEffort("my-alias", "gpt-6.2-terra", eff), "gpt-6.2-terra:"+eff)
 	}
-	// Round-20 G-16: requested gpt-6.1-sol never inherits the legacy gpt-6-sol minimal/none allowance.
-	require.Error(t, DppsValidateFutureGPT6PlusRawEffort("gpt-6.2-astra", "gpt-6-sol", "minimal"))
-	require.Error(t, DppsValidateFutureGPT6PlusRawEffort("gpt-6.2-terra", "gpt-6.1-terra", "none"))
-	require.Error(t, DppsValidateFutureGPT6PlusRawEffort("gpt-6.1-terra", "gpt-6-sol", "minimal"))
-	require.Error(t, DppsValidateFutureGPT6PlusRawEffort("gpt-6.1-sol", "gpt-6-sol", "minimal"))
+	require.NoError(t, DppsValidateFutureGPT6PlusRawEffort("gpt-6.2-astra", "gpt-6-sol", "minimal"))
+	require.NoError(t, DppsValidateFutureGPT6PlusRawEffort("gpt-6.2-terra", "gpt-6.1-terra", "none"))
+	require.NoError(t, DppsValidateFutureGPT6PlusRawEffort("gpt-6.1-terra", "gpt-6-sol", "minimal"))
+	require.NoError(t, DppsValidateFutureGPT6PlusRawEffort("gpt-6.1-sol", "gpt-6-sol", "minimal"))
 	require.NoError(t, DppsValidateFutureGPT6PlusRawEffort("gpt-6-sol", "gpt-6-sol", "minimal"))
 	// Round-16 H4/legacy-policy closure: global locked reasoning levels ultra/persistent fail closed across legacy models too.
 	for _, badGlobalEff := range []string{"ultra", "persistent", " ULTRA "} {
@@ -322,8 +327,8 @@ func TestDppsFutureGPT6PlusInstructionsAndEffort(t *testing.T) {
 		require.Error(t, DppsValidateFutureGPT6PlusRawEffort("gpt-5.4-pro", "gpt-5.4-pro", badGlobalEff), badGlobalEff)
 	}
 	require.NoError(t, DppsValidateFutureGPT6PlusReasoningEffort("gpt-5.4-pro", "high"))
-	require.Error(t, DppsValidateFutureGPT6PlusRawEffort("gpt-6.1-terra-2026-08-01-minimal", "gpt-6.1-terra", ""))
-	require.Error(t, DppsValidateFutureGPT6PlusRawEffort("gpt-6.2-terra-none", "gpt-6.2-terra", ""))
+	require.NoError(t, DppsValidateFutureGPT6PlusRawEffort("gpt-6.1-terra-2026-08-01-minimal", "gpt-6.1-terra", ""))
+	require.NoError(t, DppsValidateFutureGPT6PlusRawEffort("gpt-6.2-terra-none", "gpt-6.2-terra", ""))
 	for _, fx := range []struct {
 		raw, base, eff string
 	}{

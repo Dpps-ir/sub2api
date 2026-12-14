@@ -37,7 +37,9 @@ func normalizeKnownOpenAICodexModel(model string) string {
 		}
 	}
 
-	if base := openai.DppsFutureGPT6PlusBaseID(normalized); base != "" { return base } // DPPS hook
+	if base := openai.DppsFutureGPT6PlusBaseID(normalized); base != "" {
+		return base
+	} // DPPS hook
 	if base := openai.GPT62ModelID(normalized); base != "" {
 		return base
 	}

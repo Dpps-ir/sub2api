@@ -1793,33 +1793,30 @@ func TestGPT6MappedCompatibilityBridgesKeepReasoningAndTools(t *testing.T) {
 	}
 }
 
-func TestGPT61SolRejectsDisabledReasoningBeforeForwarding(t *testing.T) {
+func TestGPT61SolForwardsNoneAndMinimalReasoningBeforeUpstream(t *testing.T) {
 	for _, body := range []string{
 		`{"model":"public","reasoning_effort":"none"}`,
 		`{"model":"public","reasoning":{"effort":"minimal"}}`,
 		`{"model":"public","output_config":{"effort":"none"}}`,
 		`{"model":"public","thinking":{"type":"disabled"}}`,
 	} {
-		require.Error(t, validateGPT61CompatRequest([]byte(body), "gpt-6.1-sol"))
+		require.NoError(t, validateGPT61CompatRequest([]byte(body), "gpt-6.1-sol"))
 		require.NoError(t, validateGPT61CompatRequest([]byte(body), "gpt-6-sol"))
 	}
-	// Requested gpt-6.1-sol spelling never inherits legacy gpt-6-sol minimal/none allowance, even when mapped to gpt-6-sol;
-	// genuine legacy gpt-6-sol request with minimal effort remains permitted.
-	require.Error(t, validateGPT61CompatRequest([]byte(`{"model":"gpt-6.1-sol-minimal"}`), "gpt-6.1-sol"))
-	require.Error(t, validateGPT61CompatRequest([]byte(`{"model":"gpt-6.1-sol-minimal"}`), "gpt-6-sol"))
+	require.NoError(t, validateGPT61CompatRequest([]byte(`{"model":"gpt-6.1-sol-minimal"}`), "gpt-6.1-sol"))
+	require.NoError(t, validateGPT61CompatRequest([]byte(`{"model":"gpt-6.1-sol-minimal"}`), "gpt-6-sol"))
 	require.NoError(t, validateGPT61CompatRequest([]byte(`{"model":"gpt-6-sol","reasoning_effort":"minimal"}`), "gpt-6-sol"))
-	for _, field := range []string{`"reasoning_effort":"none"`, `"reasoning_effort":"minimal"`, `"tools":[{"type":"function","function":{"name":"lookup"}}]`} {
-		body := []byte(`{"model":"public",` + field + `,"messages":[{"role":"user","content":"hello"}]}`)
-		rec := httptest.NewRecorder()
-		c, _ := gin.CreateTestContext(rec)
-		c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(body))
-		account := &Account{ID: 1, Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Credentials: map[string]any{"model_mapping": map[string]any{"public": "gpt-6.1-sol"}}}
-		svc := &OpenAIGatewayService{cfg: &config.Config{}}
-		_, err := svc.forwardAsRawChatCompletions(context.Background(), c, account, body, "")
-		require.Error(t, err)
-		require.Equal(t, http.StatusBadRequest, rec.Code)
-		require.Contains(t, rec.Body.String(), "gpt-6.1-sol")
-	}
+	// Tools without Responses still fail before forwarding; none/minimal pass through verbatim.
+	toolBody := []byte(`{"model":"public","tools":[{"type":"function","function":{"name":"lookup"}}],"messages":[{"role":"user","content":"hello"}]}`)
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(toolBody))
+	account := &Account{ID: 1, Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Credentials: map[string]any{"model_mapping": map[string]any{"public": "gpt-6.1-sol"}}}
+	svc := &OpenAIGatewayService{cfg: &config.Config{}}
+	_, err := svc.forwardAsRawChatCompletions(context.Background(), c, account, toolBody, "")
+	require.Error(t, err)
+	require.Equal(t, http.StatusBadRequest, rec.Code)
+	require.Contains(t, rec.Body.String(), "gpt-6.1-sol")
 }
 
 func TestGPT61SolMappedReasoningModeAndSampling(t *testing.T) {
@@ -1840,42 +1837,31 @@ func TestGPT61SolMessagesEffortAliasesPreserveIntent(t *testing.T) {
 		applyOpenAICompatModelNormalization(req)
 		require.Equal(t, "gpt-6.1-sol", req.Model)
 		require.Equal(t, effort, req.OutputConfig.Effort)
-		_, err := apicompat.AnthropicToResponses(req)
-		if effort == "none" || effort == "minimal" {
-			require.Error(t, err)
-		} else {
-			require.NoError(t, err)
-		}
+		converted, err := apicompat.AnthropicToResponses(req)
+		require.NoError(t, err)
+		require.Equal(t, effort, converted.Reasoning.Effort)
 	}
 }
 
-func TestGPT61SolOnlyChatFallbackRejectsToolsAndDisabledReasoning(t *testing.T) {
+func TestGPT61SolOnlyChatFallbackRejectsToolsAndForwardsDisabledReasoning(t *testing.T) {
 	for _, responses := range []bool{false, true} {
-		bodies := []string{
-			`{"model":"public","max_tokens":100,"messages":[{"role":"user","content":"hi"}],"tools":[{"name":"lookup","input_schema":{"type":"object"}}]}`,
-			`{"model":"public","max_tokens":100,"messages":[{"role":"user","content":"hi"}],"thinking":{"type":"disabled"}}`,
-		}
+		body := `{"model":"public","max_tokens":100,"messages":[{"role":"user","content":"hi"}],"tools":[{"name":"lookup","input_schema":{"type":"object"}}]}`
 		if responses {
-			bodies = []string{
-				`{"model":"public","input":"hi","tools":[{"type":"function","name":"lookup","parameters":{"type":"object"}}]}`,
-				`{"model":"public","input":"hi","reasoning":{"effort":"none"}}`,
-			}
+			body = `{"model":"public","input":"hi","tools":[{"type":"function","name":"lookup","parameters":{"type":"object"}}]}`
 		}
-		for _, body := range bodies {
-			rec := httptest.NewRecorder()
-			c, _ := gin.CreateTestContext(rec)
-			c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(body))
-			account := &Account{ID: 1, Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Credentials: map[string]any{"model_mapping": map[string]any{"public": "gpt-6.1-sol"}}}
-			svc := &OpenAIGatewayService{cfg: &config.Config{}}
-			var err error
-			if responses {
-				_, err = svc.forwardResponsesViaRawChatCompletions(context.Background(), c, account, []byte(body), time.Now())
-			} else {
-				_, err = svc.forwardAnthropicViaRawChatCompletions(context.Background(), c, account, []byte(body), "")
-			}
-			require.Error(t, err)
-			require.Equal(t, http.StatusBadRequest, rec.Code)
-			require.Contains(t, rec.Body.String(), "gpt-6.1-sol")
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(body))
+		account := &Account{ID: 1, Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Credentials: map[string]any{"model_mapping": map[string]any{"public": "gpt-6.1-sol"}}}
+		svc := &OpenAIGatewayService{cfg: &config.Config{}}
+		var err error
+		if responses {
+			_, err = svc.forwardResponsesViaRawChatCompletions(context.Background(), c, account, []byte(body), time.Now())
+		} else {
+			_, err = svc.forwardAnthropicViaRawChatCompletions(context.Background(), c, account, []byte(body), "")
 		}
+		require.Error(t, err)
+		require.Equal(t, http.StatusBadRequest, rec.Code)
+		require.Contains(t, rec.Body.String(), "gpt-6.1-sol")
 	}
 }

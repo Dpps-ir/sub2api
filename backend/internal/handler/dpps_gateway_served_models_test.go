@@ -3235,11 +3235,11 @@ func TestDppsPinnedOpenAIModelsHTTP_AmbiguousCaseFoldedKeysAndNilService(t *test
 		require.Contains(t, unpIDs, "gpt-6.3-unseated")
 		require.Contains(t, unpIDs, "gpt-5.3-codex")
 		require.NoError(t, openai.DppsValidateFutureGPT6PlusReasoningEffort(listedAstra, "high"))
-		require.Error(t, openai.DppsValidateFutureGPT6PlusReasoningEffort(listedAstra, "none"))
-		require.Error(t, openai.DppsValidateFutureGPT6PlusReasoningEffort(listedAstra, "minimal"))
+		require.NoError(t, openai.DppsValidateFutureGPT6PlusReasoningEffort(listedAstra, "none"))
+		require.NoError(t, openai.DppsValidateFutureGPT6PlusReasoningEffort(listedAstra, "minimal"))
 		require.Error(t, openai.DppsValidateFutureGPT6PlusReasoningEffort(listedAstra, "ultra"))
 		require.NoError(t, openai.DppsValidateFutureGPT6PlusRawEffort(listedAstra, openai.DppsFutureGPT6PlusBaseID(listedAstra), "high"))
-		require.Error(t, openai.DppsValidateFutureGPT6PlusRawEffort(listedAstra, openai.DppsFutureGPT6PlusBaseID(listedAstra), "none"))
+		require.NoError(t, openai.DppsValidateFutureGPT6PlusRawEffort(listedAstra, openai.DppsFutureGPT6PlusBaseID(listedAstra), "none"))
 
 		// Pinned HTTP listing must match the exact same G-17 parity and expose gpt-6.3_astra.
 		pinAcc := newPinnedCodexAccount(835, service.StatusActive, true, false)

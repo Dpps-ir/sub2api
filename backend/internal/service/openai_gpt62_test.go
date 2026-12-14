@@ -7,18 +7,18 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
-	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 )
 
 func TestGPT62IdentityEffortAndSampling(t *testing.T) {
@@ -37,12 +37,14 @@ func TestGPT62IdentityEffortAndSampling(t *testing.T) {
 		}
 		for _, effort := range []string{"none", "minimal"} {
 			for _, body := range []string{`{"reasoning":{"effort":"` + effort + `"}}`, `{"reasoning_effort":"` + effort + `"}`, `{"output_config":{"effort":"` + effort + `"}}`, `{"model":"` + base + `-` + effort + `"}`} {
-				require.ErrorContains(t, validateGPT61CompatRequest([]byte(body), base), "does not support reasoning effort")
+				require.NoError(t, validateGPT61CompatRequest([]byte(body), base))
 			}
-			_, err := apicompat.ChatCompletionsToResponses(&apicompat.ChatCompletionsRequest{Model: base, ReasoningEffort: effort})
-			require.Error(t, err)
-			_, err = apicompat.AnthropicToResponses(&apicompat.AnthropicRequest{Model: base, OutputConfig: &apicompat.AnthropicOutputConfig{Effort: effort}})
-			require.Error(t, err)
+			chatConv, err := apicompat.ChatCompletionsToResponses(&apicompat.ChatCompletionsRequest{Model: base, ReasoningEffort: effort})
+			require.NoError(t, err)
+			require.Equal(t, effort, chatConv.Reasoning.Effort)
+			msgConv, err := apicompat.AnthropicToResponses(&apicompat.AnthropicRequest{Model: base, OutputConfig: &apicompat.AnthropicOutputConfig{Effort: effort}})
+			require.NoError(t, err)
+			require.Equal(t, effort, msgConv.Reasoning.Effort)
 		}
 		sampling := 0.7
 		for _, effort := range []string{"low", "medium", "high", "xhigh", "max"} {
@@ -67,38 +69,26 @@ func TestGPT62IdentityEffortAndSampling(t *testing.T) {
 	}
 }
 
-func TestGPT62CompatHTTPRejectsDisabledReasoning(t *testing.T) {
+func TestGPT62CompatHTTPForwardsNoneAndMinimalEffortVerbatim(t *testing.T) {
 	for _, model := range []string{"gpt-6.2-sol", "gpt-6.2-astra"} {
-		for _, protocol := range []string{"chat", "responses", "messages"} {
-			for _, effort := range []string{"none", "minimal"} {
-				t.Run(model+protocol+effort, func(t *testing.T) {
-					var body string
-					switch protocol {
-					case "chat":
-						body = fmt.Sprintf(`{"model":"public","reasoning_effort":%q,"messages":[{"role":"user","content":"hi"}]}`, effort)
-					case "responses":
-						body = fmt.Sprintf(`{"model":"public","reasoning":{"effort":%q},"input":"hi"}`, effort)
-					case "messages":
-						body = fmt.Sprintf(`{"model":"public","output_config":{"effort":%q},"messages":[{"role":"user","content":"hi"}],"max_tokens":100}`, effort)
-					}
-					recorder := httptest.NewRecorder()
-					c, _ := gin.CreateTestContext(recorder)
-					c.Request = httptest.NewRequest(http.MethodPost, "/v1/"+protocol, strings.NewReader(body))
-					account := &Account{ID: 1, Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Credentials: map[string]any{"model_mapping": map[string]any{"public": model}}}
-					svc := &OpenAIGatewayService{cfg: &config.Config{}}
-					var err error
-					switch protocol {
-					case "chat":
-						_, err = svc.forwardAsRawChatCompletions(context.Background(), c, account, []byte(body), "")
-					case "responses":
-						_, err = svc.forwardResponsesViaRawChatCompletions(context.Background(), c, account, []byte(body), time.Now())
-					case "messages":
-						_, err = svc.forwardAnthropicViaRawChatCompletions(context.Background(), c, account, []byte(body), "")
-					}
-					require.ErrorContains(t, err, "does not support reasoning effort")
-					require.Equal(t, http.StatusBadRequest, recorder.Code)
-				})
-			}
+		for _, effort := range []string{"none", "minimal"} {
+			t.Run(model+effort, func(t *testing.T) {
+				chatBody := fmt.Sprintf(`{"model":"public","reasoning_effort":%q,"messages":[{"role":"user","content":"hi"}]}`, effort)
+				account := passthroughArgsFallbackAccount()
+				account.Credentials["model_mapping"] = map[string]any{"public": model}
+				capturedChat := &httpUpstreamRecorder{err: errors.New("capture outbound chat")}
+				svc := &OpenAIGatewayService{cfg: passthroughArgsTestConfig(), httpUpstream: capturedChat}
+				_, err := svc.forwardAsRawChatCompletions(context.Background(), adaptiveProtocolTestContext("/v1/chat/completions", []byte(chatBody)), account, []byte(chatBody), "")
+				require.Error(t, err)
+				require.Equal(t, effort, gjson.GetBytes(capturedChat.lastBody, "reasoning_effort").String())
+
+				respBody := fmt.Sprintf(`{"model":"public","reasoning":{"effort":%q},"input":"hi"}`, effort)
+				capturedResp := &httpUpstreamRecorder{err: errors.New("capture outbound responses-to-chat")}
+				svcResp := &OpenAIGatewayService{cfg: passthroughArgsTestConfig(), httpUpstream: capturedResp}
+				_, err = svcResp.forwardResponsesViaRawChatCompletions(context.Background(), adaptiveProtocolTestContext("/v1/responses", []byte(respBody)), account, []byte(respBody), time.Now())
+				require.Error(t, err)
+				require.Equal(t, effort, gjson.GetBytes(capturedResp.lastBody, "reasoning_effort").String())
+			})
 		}
 	}
 }
@@ -291,6 +281,26 @@ func TestGPT62SubscriptionUltrafastInManifestAndForcedRequests(t *testing.T) {
 				require.Len(t, tiers, 1)
 				require.Equal(t, OpenAIFastTierPriority, forced)
 			}
+		})
+	}
+}
+
+func TestForward_OAuthPreservesMinimalAndNoneEffortVerbatim(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, effort := range []string{"minimal", "none"} {
+		t.Run(effort, func(t *testing.T) {
+			s := newAstraOAuthSetup(t, false)
+			inner := `{"id":"resp_effort","model":"gpt-6.3-astra","output":[],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}`
+			s.upstream.resp = &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+				Body:       io.NopCloser(strings.NewReader(codexCompletedSSE(inner))),
+			}
+			body := []byte(fmt.Sprintf(`{"model":"gpt-6.3-astra","stream":true,"reasoning":{"effort":%q},"input":[{"type":"message","role":"user","content":"hi"}]}`, effort))
+			result, err := s.svc.Forward(context.Background(), s.c, s.account, body)
+			require.NoError(t, err)
+			require.NotNil(t, result)
+			require.Equal(t, effort, gjson.GetBytes(s.upstream.lastBody, "reasoning.effort").String())
 		})
 	}
 }

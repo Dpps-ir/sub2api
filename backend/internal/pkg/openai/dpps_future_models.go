@@ -103,29 +103,7 @@ func dppsIsApprovedGPT60SolSpelling(canonical string) bool {
 }
 
 func dppsRestrictedEffortDisallowed(info dppsFutureRawInfo, canonical, effort string) bool {
-	eff := strings.ToLower(strings.TrimSpace(effort))
-	if eff != "none" && eff != "minimal" {
-		return false
-	}
-	if !info.isGPT6Plus && !info.isFutureGPT6Plus {
-		return false
-	}
-	if info.isFutureGPT6Plus {
-		return info.hasRestrictedFamily || info.family == "astra" || info.family == "sol"
-	}
-	if IsGPT61TerraModelSpelling(canonical) || (info.majorNum == 6 && info.minorNum == 1 && info.family == "terra") {
-		return eff == "minimal"
-	}
-	if GPT62ModelID(canonical) != "" || (info.majorNum == 6 && info.minorNum == 2) {
-		return true
-	}
-	if !info.hasAstra && !info.hasSol {
-		return false
-	}
-	if dppsIsApprovedGPT60SolSpelling(canonical) {
-		return false
-	}
-	return true
+	return false
 }
 
 func dppsKnownFamilyFromBase(base string) string {
@@ -405,7 +383,7 @@ func dppsInspectFutureGPT6PlusRawOnce(canonical string) dppsFutureRawInfo {
 		info.base = ver + "-" + rest
 		info.family = firstNonEmpty(info.family, dppsKnownFamilyFromBase(info.base))
 	}
-	info.ok = !info.invalid && !info.isLocked && !(info.hasRestrictedFamily && info.sawDisallowedEff)
+	info.ok = !info.invalid && !info.isLocked
 	return info
 }
 

@@ -1683,7 +1683,9 @@ func (s *PricingService) matchOpenAIModel(model string) *LiteLLMModelPricing {
 		}
 		return openAIGPT61TerraFallbackPricing
 	}
-	if p := dppsLookupFutureGPT6PlusPricing(s.pricingData, model); p != nil { return p } // DPPS hook
+	if p := dppsLookupFutureGPT6PlusPricing(s.pricingData, model); p != nil {
+		return p
+	} // DPPS hook
 	if base := openai.GPT62ModelID(model); base != "" {
 		if pricing, ok := s.pricingData[base]; ok {
 			return pricing

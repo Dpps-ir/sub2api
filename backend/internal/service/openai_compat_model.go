@@ -8,7 +8,9 @@ import (
 )
 
 func NormalizeOpenAICompatRequestedModel(model string) string {
-	if base := openai.DppsFutureGPT6PlusBaseID(model); base != "" { return base } // DPPS hook
+	if base := openai.DppsFutureGPT6PlusBaseID(model); base != "" {
+		return base
+	} // DPPS hook
 	if base := openai.GPT62ModelID(model); base != "" {
 		return base
 	}
@@ -31,7 +33,9 @@ func NormalizeOpenAICompatRequestedModel(model string) string {
 }
 
 func applyOpenAICompatModelNormalization(req *apicompat.AnthropicRequest) {
-	if dppsApplyFutureGPT6PlusCompatNormalization(req) { return } // DPPS hook
+	if dppsApplyFutureGPT6PlusCompatNormalization(req) {
+		return
+	} // DPPS hook
 	if req != nil && (openai.GPT62ModelID(req.Model) != "" || openai.IsGPT61SolModelSpelling(req.Model) || openai.IsGPT61TerraModelSpelling(req.Model)) {
 		canonical := openai.CanonicalizeOpenAIModelAliasSpelling(req.Model)
 		baseModel := NormalizeOpenAICompatRequestedModel(req.Model)

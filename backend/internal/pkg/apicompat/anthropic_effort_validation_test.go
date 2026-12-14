@@ -7,29 +7,34 @@ import (
 )
 
 func TestAnthropicToResponsesDeferredEffortValidation(t *testing.T) {
-	for _, effort := range []string{"", "low", "high", "max"} {
-		t.Run(effort, func(t *testing.T) {
-			req := &AnthropicRequest{
-				Model:        "gpt-6.1-sol",
-				MaxTokens:    1,
-				Thinking:     &AnthropicThinking{Type: "disabled"},
-				OutputConfig: &AnthropicOutputConfig{Effort: effort},
-			}
-			_, err := AnthropicToResponses(req)
-			require.Error(t, err)
-			_, err = AnthropicToResponsesWithMinOutputTokens(req, 32)
-			require.Error(t, err)
-			converted, err := AnthropicToResponsesWithOptions(req, AnthropicToResponsesOptions{
-				MinOutputTokens:                32,
-				DeferReasoningEffortValidation: true,
-			})
-			require.NoError(t, err)
-			require.Equal(t, "gpt-6.1-sol", converted.Model)
-			require.Equal(t, "none", converted.Reasoning.Effort)
-			require.Empty(t, converted.Reasoning.Summary)
-			require.Equal(t, 32, *converted.MaxOutputTokens)
-			require.Equal(t, "disabled", req.Thinking.Type)
-			require.Equal(t, effort, req.OutputConfig.Effort)
-		})
+	// none is forwarded verbatim to upstream when DPPS enables it.
+	noneReq := &AnthropicRequest{
+		Model:        "gpt-6.1-sol",
+		MaxTokens:    1,
+		Thinking:     &AnthropicThinking{Type: "disabled"},
+		OutputConfig: &AnthropicOutputConfig{Effort: "high"},
 	}
+	noneConverted, err := AnthropicToResponses(noneReq)
+	require.NoError(t, err)
+	require.Equal(t, "none", noneConverted.Reasoning.Effort)
+	require.Empty(t, noneConverted.Reasoning.Summary)
+
+	// ultra remains locked unless deferred validation is enabled.
+	ultraReq := &AnthropicRequest{
+		Model:        "gpt-6.1-sol",
+		MaxTokens:    1,
+		OutputConfig: &AnthropicOutputConfig{Effort: "ultra"},
+	}
+	_, err = AnthropicToResponses(ultraReq)
+	require.Error(t, err)
+	_, err = AnthropicToResponsesWithMinOutputTokens(ultraReq, 32)
+	require.Error(t, err)
+	converted, err := AnthropicToResponsesWithOptions(ultraReq, AnthropicToResponsesOptions{
+		MinOutputTokens:                32,
+		DeferReasoningEffortValidation: true,
+	})
+	require.NoError(t, err)
+	require.Equal(t, "gpt-6.1-sol", converted.Model)
+	require.Equal(t, "ultra", converted.Reasoning.Effort)
+	require.Equal(t, 32, *converted.MaxOutputTokens)
 }

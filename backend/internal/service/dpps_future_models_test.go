@@ -154,14 +154,14 @@ func TestDppsFutureGPT6PlusEndToEndRoutingAndBilling(t *testing.T) {
 		require.NotContains(t, string(out), "temperature")
 		require.NotContains(t, string(out), "top_p")
 
-		require.Error(t, validateGPT61RawEffort([]byte(`{"model":"gpt-6.3-astra","reasoning":{"effort":"none"}}`), "gpt-6.3-astra"))
-		require.Error(t, validateGPT61RawEffort([]byte(`{"model":"gpt-6.3-astra","reasoning":{"effort":"minimal"}}`), "gpt-6.3-astra"))
+		require.NoError(t, validateGPT61RawEffort([]byte(`{"model":"gpt-6.3-astra","reasoning":{"effort":"none"}}`), "gpt-6.3-astra"))
+		require.NoError(t, validateGPT61RawEffort([]byte(`{"model":"gpt-6.3-astra","reasoning":{"effort":"minimal"}}`), "gpt-6.3-astra"))
 		require.Error(t, validateGPT61RawEffort([]byte(`{"model":"gpt-6.3-astra","reasoning":{"effort":"ultra"}}`), "gpt-6.3-astra"))
 		require.Error(t, validateGPT61RawEffort([]byte(`{"model":"gpt-6.3-astra","reasoning_effort":"persistent"}`), "gpt-6.3-astra"))
 		require.Error(t, validateGPT61RawEffort([]byte(`{"model":"gpt-6.3-astra-ultra"}`), "gpt-6.3-astra-ultra"))
 		require.Error(t, validateGPT61RawEffort([]byte(`{"model":"gpt-6.3-astra-ultra"}`), "gpt-6.3-astra"))
 		require.Error(t, validateGPT61RawEffort([]byte(`{"model":"gpt-6.3-astra-ultra-2026-04-01"}`), "gpt-6.3-astra"))
-		require.Error(t, validateGPT61RawEffort([]byte(`{"model":"gpt-6.3-astra-none-2026-04-01"}`), "gpt-6.3-astra"))
+		require.NoError(t, validateGPT61RawEffort([]byte(`{"model":"gpt-6.3-astra-none-2026-04-01"}`), "gpt-6.3-astra"))
 		require.Error(t, validateGPT61RawEffort([]byte(`{"model":"gpt-6.3-astra-ultra-unknown"}`), "gpt-6.3-unknown"))
 		require.Error(t, validateGPT61RawEffort([]byte(`{"model":"gpt-6.3-unknown-persistent"}`), "gpt-6.3-unknown"))
 		require.Error(t, validateGPT61RawEffort([]byte(`{"model":"gpt-6.3-astra-none-foo"}`), "gpt-6.3-astra-none-foo"))
@@ -175,11 +175,12 @@ func TestDppsFutureGPT6PlusEndToEndRoutingAndBilling(t *testing.T) {
 		require.NoError(t, validateGPT61RawEffort([]byte(`{"model":"openai/gpt-7_nova","reasoning":{"effort":"high"}}`), "gpt-7-nova"))
 		require.NoError(t, validateGPT61RawEffort([]byte(`{"model":"gpt-6.2_astra","reasoning":{"effort":"high"}}`), "gpt-6.2-astra"))
 		require.NoError(t, validateGPT61RawEffort([]byte(`{"model":"gpt-6.3_astra","reasoning":{"effort":"high"}}`), "gpt-6.3-astra"))
-		for _, disallowedEff := range []string{"none", "minimal", "ultra", "persistent"} {
-			require.Error(t, validateGPT61RawEffort([]byte(fmt.Sprintf(`{"model":"gpt-6.3_astra","reasoning":{"effort":%q}}`, disallowedEff)), "gpt-6.3-astra"), disallowedEff)
+		for _, allowedEff := range []string{"none", "minimal"} {
+			require.NoError(t, validateGPT61RawEffort([]byte(fmt.Sprintf(`{"model":"gpt-6.3_astra","reasoning":{"effort":%q}}`, allowedEff)), "gpt-6.3-astra"), allowedEff)
+			require.NoError(t, validateGPT61RawEffort([]byte(fmt.Sprintf(`{"model":"gpt-6.2_astra","reasoning":{"effort":%q}}`, allowedEff)), "gpt-6.2-astra"), allowedEff)
 		}
-		for _, disallowedEff := range []string{"none", "minimal"} {
-			require.Error(t, validateGPT61RawEffort([]byte(fmt.Sprintf(`{"model":"gpt-6.2_astra","reasoning":{"effort":%q}}`, disallowedEff)), "gpt-6.2-astra"), disallowedEff)
+		for _, disallowedEff := range []string{"ultra", "persistent"} {
+			require.Error(t, validateGPT61RawEffort([]byte(fmt.Sprintf(`{"model":"gpt-6.3_astra","reasoning":{"effort":%q}}`, disallowedEff)), "gpt-6.3-astra"), disallowedEff)
 		}
 		require.Error(t, validateGPT61RawEffort([]byte(`{"model":"gpt-6.3__astra","reasoning":{"effort":"high"}}`), "gpt-6.3-astra"))
 		require.Error(t, validateGPT61RawEffort([]byte(`{"model":"gpt-6.3_-astra","reasoning":{"effort":"high"}}`), "gpt-6.3-astra"))
@@ -197,10 +198,10 @@ func TestDppsFutureGPT6PlusEndToEndRoutingAndBilling(t *testing.T) {
 		// G-04 redacted error strings, and date-qualified compat effort extraction.
 		require.NoError(t, validateGPT61RawEffort([]byte(`{"model":"gpt-6.0-luna","reasoning":{"effort":"high"}}`), "gpt-6.0-luna"))
 		require.NoError(t, validateGPT61RawEffort([]byte(`{"model":"gpt-7.0-nova","reasoning":{"effort":"high"}}`), "gpt-7.0-nova"))
-		require.Error(t, validateGPT61RawEffort([]byte(`{"model":"gpt-6-astra-minimal","reasoning":{"effort":"high"}}`), "gpt-7-nova"))
-		require.Error(t, validateGPT61RawEffort([]byte(`{"model":"gpt-6-astra-minimal","reasoning":{"effort":"high"}}`), "gpt-6-sol"))
-		require.Error(t, validateGPT61RawEffort([]byte(`{"model":"gpt-6.1-sol-none","reasoning":{"effort":"high"}}`), "gpt-7-nova"))
-		require.Error(t, validateGPT61RawEffort([]byte(`{"model":"gpt-6.1-sol-none"}`), "gpt-6-sol"))
+		require.NoError(t, validateGPT61RawEffort([]byte(`{"model":"gpt-6-astra-minimal","reasoning":{"effort":"high"}}`), "gpt-7-nova"))
+		require.NoError(t, validateGPT61RawEffort([]byte(`{"model":"gpt-6-astra-minimal","reasoning":{"effort":"high"}}`), "gpt-6-sol"))
+		require.NoError(t, validateGPT61RawEffort([]byte(`{"model":"gpt-6.1-sol-none","reasoning":{"effort":"high"}}`), "gpt-7-nova"))
+		require.NoError(t, validateGPT61RawEffort([]byte(`{"model":"gpt-6.1-sol-none"}`), "gpt-6-sol"))
 
 		for _, dupBody := range []string{
 			`{"model":"gpt-6.3-astra","reasoning":{"effort":"high","effort":"ultra"}}`,
@@ -246,16 +247,16 @@ func TestDppsFutureGPT6PlusEndToEndRoutingAndBilling(t *testing.T) {
 			`{"model":"gpt-6.3-astra","reasoning_effort":"high","rea\u017Foning_effort":"ultra"}`,
 			`{"model":"gpt-6.3-astra","rea\u017Foning_effort":"ultra","reasoning_effort":"high"}`,
 			`{"model":"gpt-6.3-astra","rea\u017Foning":{"effort":"ultra"}}`,
-			`{"model":"gpt-6.3-astra","rea\u017Foning":{"effort":"none"}}`,
+			`{"model":"gpt-6.3-astra","reasoning":{"effort":"high"},"rea\u017Foning":{"effort":"none"}}`,
 		} {
 			require.Error(t, validateGPT61RawEffort([]byte(unicodeFoldBody), "gpt-6.3-astra"), unicodeFoldBody)
 		}
-		require.Error(t, validateGPT61RawEffort([]byte(`{"model":"gpt-6-preview-sol-none","reasoning":{"effort":"high"}}`), "gpt-6-sol"))
-		require.Error(t, validateGPT61RawEffort([]byte(`{"model":"gpt-6-preview-sol","reasoning":{"effort":"none"}}`), "gpt-6-sol"))
-		require.Error(t, validateGPT61RawEffort([]byte(`{"model":"gpt-6-sol-minimal","reasoning":{"effort":"high"}}`), "gpt-6-sol"))
+		require.NoError(t, validateGPT61RawEffort([]byte(`{"model":"gpt-6-preview-sol-none","reasoning":{"effort":"high"}}`), "gpt-6-sol"))
+		require.NoError(t, validateGPT61RawEffort([]byte(`{"model":"gpt-6-preview-sol","reasoning":{"effort":"none"}}`), "gpt-6-sol"))
+		require.NoError(t, validateGPT61RawEffort([]byte(`{"model":"gpt-6-sol-minimal","reasoning":{"effort":"high"}}`), "gpt-6-sol"))
 		require.NoError(t, validateGPT61RawEffort([]byte(`{"model":"gpt-6-sol","reasoning":{"effort":"minimal"}}`), "gpt-6-sol"))
 		require.NoError(t, validateGPT61RawEffort([]byte(`{"model":"gpt-6-sol","reasoning":{"effort":"none"}}`), "gpt-6-sol"))
-		require.Error(t, validateGPT61RawEffort([]byte(`{"model":"my-alias","reasoning":{"effort":"minimal"}}`), "gpt-6.1-sol"))
+		require.NoError(t, validateGPT61RawEffort([]byte(`{"model":"my-alias","reasoning":{"effort":"minimal"}}`), "gpt-6.1-sol"))
 		for _, fx := range []struct{ raw, wantBase string }{
 			{"gpt-6.3-astra-2026-08-01-max", "gpt-6.3-astra"},
 			{"gpt-6.3-astra-max-2026-08-01", "gpt-6.3-astra"},
