@@ -2843,3 +2843,13 @@ func TestLoadSimpleModeAutoCreateDefaultGroups(t *testing.T) {
 		})
 	}
 }
+
+func TestServerIdleTimeoutDefaultAlignedWithEdge(t *testing.T) {
+	resetViperWithJWTSecret(t)
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	require.NoError(t, os.WriteFile(path, []byte("run_mode: simple\n"), 0o600))
+	t.Setenv("CONFIG_FILE", path)
+	cfg, err := LoadForBootstrap()
+	require.NoError(t, err)
+	require.Equal(t, 3600, cfg.Server.IdleTimeout)
+}

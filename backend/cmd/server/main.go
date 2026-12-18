@@ -124,7 +124,7 @@ func runSetupServer() {
 		Addr:              addr,
 		Handler:           r,
 		ReadHeaderTimeout: 30 * time.Second,
-		IdleTimeout:       120 * time.Second,
+		IdleTimeout:       3600 * time.Second,
 		Protocols:         protocols,
 	}
 
