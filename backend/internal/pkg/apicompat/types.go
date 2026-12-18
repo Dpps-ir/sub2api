@@ -422,6 +422,7 @@ type ResponsesContentPart struct {
 	Text                  string          `json:"text,omitempty"`
 	Refusal               string          `json:"refusal,omitempty"`   // type=refusal
 	ImageURL              string          `json:"image_url,omitempty"` // data URI for input_image
+	Detail                string          `json:"detail,omitempty"`    // optional low|high|auto image detail
 
 	// input_file fields.
 	Filename string `json:"filename,omitempty"`
