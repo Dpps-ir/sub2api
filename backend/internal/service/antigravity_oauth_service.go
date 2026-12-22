@@ -22,6 +22,18 @@ func NewAntigravityOAuthService(proxyRepo ProxyRepository) *AntigravityOAuthServ
 	}
 }
 
+// WithSessionStore replaces the in-memory OAuth session store (e.g. Redis-backed
+// for multi-replica deployments). Redis wiring stays in wire.go (depguard).
+func (s *AntigravityOAuthService) WithSessionStore(store *antigravity.SessionStore) *AntigravityOAuthService {
+	if s != nil && store != nil {
+		if s.sessionStore != nil {
+			s.sessionStore.Stop()
+		}
+		s.sessionStore = store
+	}
+	return s
+}
+
 // AntigravityAuthURLResult is the result of generating an authorization URL
 type AntigravityAuthURLResult struct {
 	AuthURL   string `json:"auth_url"`

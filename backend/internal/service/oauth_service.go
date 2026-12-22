@@ -58,6 +58,18 @@ func NewOAuthService(proxyRepo ProxyRepository, oauthClient ClaudeOAuthClient) *
 	}
 }
 
+// WithSessionStore replaces the in-memory OAuth session store (e.g. Redis-backed
+// for multi-replica deployments). Redis wiring stays in wire.go (depguard).
+func (s *OAuthService) WithSessionStore(store *oauth.SessionStore) *OAuthService {
+	if s != nil && store != nil {
+		if s.sessionStore != nil {
+			s.sessionStore.Stop()
+		}
+		s.sessionStore = store
+	}
+	return s
+}
+
 // GenerateAuthURLResult contains the authorization URL and session info
 type GenerateAuthURLResult struct {
 	AuthURL   string `json:"auth_url"`

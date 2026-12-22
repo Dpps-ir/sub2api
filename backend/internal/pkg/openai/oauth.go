@@ -1,16 +1,21 @@
 package openai
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"net/url"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/Wei-Shaw/sub2api/internal/pkg/redissession"
+	"github.com/redis/go-redis/v9"
 )
 
 // OpenAI OAuth Constants (from CRS project - Codex CLI client)
@@ -49,34 +54,91 @@ type OAuthSession struct {
 	CreatedAt    time.Time `json:"created_at"`
 }
 
-// SessionStore manages OAuth sessions in memory
+const redisSessionOpTimeout = 3 * time.Second
+
+// SessionStore manages OAuth sessions with an optional Redis backend for
+// multi-replica deployments.
 type SessionStore struct {
-	mu       sync.RWMutex
-	sessions map[string]*OAuthSession
-	stopOnce sync.Once
-	stopCh   chan struct{}
+	mu        sync.RWMutex
+	sessions  map[string]*OAuthSession
+	localOnly map[string]struct{}
+	stopOnce  sync.Once
+	stopCh    chan struct{}
+	remote    *redissession.Store
 }
 
 // NewSessionStore creates a new session store
 func NewSessionStore() *SessionStore {
 	store := &SessionStore{
-		sessions: make(map[string]*OAuthSession),
-		stopCh:   make(chan struct{}),
+		sessions:  make(map[string]*OAuthSession),
+		localOnly: make(map[string]struct{}),
+		stopCh:    make(chan struct{}),
 	}
 	// Start cleanup goroutine
 	go store.cleanup()
 	return store
 }
 
+// NewRedisSessionStore creates a session store backed by Redis when rdb is non-nil.
+func NewRedisSessionStore(rdb *redis.Client) *SessionStore {
+	store := NewSessionStore()
+	if rdb != nil {
+		store.remote = redissession.New(rdb, "oauth:session:openai", SessionTTL)
+	}
+	return store
+}
+
 // Set stores a session
 func (s *SessionStore) Set(sessionID string, session *OAuthSession) {
+	if s == nil || session == nil {
+		return
+	}
+	var remoteErr error
+	if s.remote != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), redisSessionOpTimeout)
+		defer cancel()
+		remoteErr = s.remote.Set(ctx, sessionID, session)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.sessions[sessionID] = session
+	if remoteErr != nil {
+		s.localOnly[sessionID] = struct{}{}
+		slog.Warn("openai oauth session Redis write failed; using process-local fallback", "error", remoteErr)
+	} else {
+		delete(s.localOnly, sessionID)
+	}
 }
 
 // Get retrieves a session
 func (s *SessionStore) Get(sessionID string) (*OAuthSession, bool) {
+	if s == nil {
+		return nil, false
+	}
+	if s.isLocalOnly(sessionID) {
+		return s.getMemory(sessionID)
+	}
+	if s.remote != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), redisSessionOpTimeout)
+		defer cancel()
+		var session OAuthSession
+		ok, err := s.remote.Get(ctx, sessionID, &session)
+		if err != nil {
+			slog.Warn("openai oauth session Redis read failed", "error", err)
+			return nil, false
+		}
+		if !ok || time.Since(session.CreatedAt) > SessionTTL {
+			return nil, false
+		}
+		s.mu.Lock()
+		s.sessions[sessionID] = &session
+		s.mu.Unlock()
+		return &session, true
+	}
+	return s.getMemory(sessionID)
+}
+
+func (s *SessionStore) getMemory(sessionID string) (*OAuthSession, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	session, ok := s.sessions[sessionID]
@@ -90,11 +152,29 @@ func (s *SessionStore) Get(sessionID string) (*OAuthSession, bool) {
 	return session, true
 }
 
+func (s *SessionStore) isLocalOnly(sessionID string) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	_, ok := s.localOnly[sessionID]
+	return ok
+}
+
 // Delete removes a session
 func (s *SessionStore) Delete(sessionID string) {
+	if s == nil {
+		return
+	}
+	if s.remote != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), redisSessionOpTimeout)
+		defer cancel()
+		if err := s.remote.Delete(ctx, sessionID); err != nil {
+			slog.Warn("openai oauth session Redis delete failed", "error", err)
+		}
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	delete(s.sessions, sessionID)
+	delete(s.localOnly, sessionID)
 }
 
 // Stop stops the cleanup goroutine
@@ -117,6 +197,7 @@ func (s *SessionStore) cleanup() {
 			for id, session := range s.sessions {
 				if time.Since(session.CreatedAt) > SessionTTL {
 					delete(s.sessions, id)
+					delete(s.localOnly, id)
 				}
 			}
 			s.mu.Unlock()
