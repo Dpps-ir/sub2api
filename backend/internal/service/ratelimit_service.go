@@ -1876,6 +1876,7 @@ func (s *RateLimitService) persistOpenAICodexSnapshot(ctx context.Context, accou
 	if len(updates) == 0 {
 		return
 	}
+	dppsFilterCodexFreeTierUpdate(account.ID, updates, snapshot.PrimaryWindowMinutes) // DPPS hook
 	if err := s.accountRepo.UpdateExtra(ctx, account.ID, updates); err != nil {
 		slog.Warn("openai_codex_snapshot_persist_failed", "account_id", account.ID, "error", err)
 		return

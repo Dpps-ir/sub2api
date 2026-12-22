@@ -63,6 +63,7 @@ type DppsSeatDTO struct {
 	PausedUntil           *time.Time            `json:"paused_until"`
 	SchedulingThreshold   *int                  `json:"scheduling_threshold"`
 	AutoPause             *DppsSeatAutoPauseDTO `json:"auto_pause,omitempty"`
+	FreeTierDetected      bool                  `json:"free_tier_detected,omitempty"`
 }
 
 // DppsSeatWindowAutoPauseDTO is the per-window auto-pause projection inside DppsSeatDTO.
@@ -408,6 +409,7 @@ func dppsSeatFromService(s service.DppsSeat) DppsSeatDTO {
 		PausedUntil:           dppsNormalizeUTCTimePtr(s.PausedUntil),
 		SchedulingThreshold:   s.SchedulingThreshold,
 		AutoPause:             dppsSeatAutoPauseFromService(s.AutoPause),
+		FreeTierDetected:      s.FreeTierDetected,
 	}
 }
 

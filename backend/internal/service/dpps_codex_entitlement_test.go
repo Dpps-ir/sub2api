@@ -5,6 +5,7 @@ package service
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 )
@@ -90,6 +91,65 @@ func TestDPPSFreeTierExclusionAndSync(t *testing.T) {
 	require.True(t, isOpenAICodexFreeTierAccount(stalePlusWithFreeWin))
 	require.False(t, supportsOpenAIRequestModel(stalePlusWithFreeWin, "gpt-6.3-astra", false))
 	require.True(t, supportsOpenAIRequestModel(stalePlusWithFreeWin, "gpt-6-luna", false))
+
+	// DppsSeat projection must expose FreeTierDetected from plan_type=free, extra flag, or 43200m/0m window.
+	now := time.Now()
+	seatFreePlan := dppsAccountToSeatWithDefaults(freeByPlan, OpsOpenAIAccountQuotaAutoPauseSettings{}, now)
+	require.True(t, seatFreePlan.FreeTierDetected)
+	seatFreeFlag := dppsAccountToSeatWithDefaults(freeByFlag, OpsOpenAIAccountQuotaAutoPauseSettings{}, now)
+	require.True(t, seatFreeFlag.FreeTierDetected)
+	seatStaleWin := dppsAccountToSeatWithDefaults(stalePlusWithFreeWin, OpsOpenAIAccountQuotaAutoPauseSettings{}, now)
+	require.True(t, seatStaleWin.FreeTierDetected)
+	seatPlus := dppsAccountToSeatWithDefaults(plus, OpsOpenAIAccountQuotaAutoPauseSettings{}, now)
+	require.False(t, seatPlus.FreeTierDetected)
+}
+
+func TestDPPSFreeTierTrackerAndMissingHeaders(t *testing.T) {
+	dppsGlobalFreeTierTracker.Reset()
+	t.Cleanup(dppsGlobalFreeTierTracker.Reset)
+	now := time.Now()
+
+	// Missing window-minute headers must NOT clobber codex_free_tier_detected to false.
+	u5 := 10.0
+	missingWinUpdates := buildCodexUsageExtraUpdates(&OpenAICodexUsageSnapshot{PrimaryUsedPercent: &u5}, now)
+	_, hasFlag := missingWinUpdates["codex_free_tier_detected"]
+	require.False(t, hasFlag, "missing window-minute headers must not write codex_free_tier_detected=false")
+
+	// Newly-seen paid account omits flag (scheduler-neutral).
+	pPaid, sPaid := 300, 10080
+	paid1 := buildCodexUsageExtraUpdates(&OpenAICodexUsageSnapshot{PrimaryWindowMinutes: &pPaid, SecondaryWindowMinutes: &sPaid}, now)
+	require.Equal(t, false, paid1["codex_free_tier_detected"])
+	require.False(t, dppsFilterCodexFreeTierUpdate(42, paid1, &pPaid))
+	_, hasFlag = paid1["codex_free_tier_detected"]
+	require.False(t, hasFlag)
+
+	// Steady-state paid omits flag.
+	paid2 := buildCodexUsageExtraUpdates(&OpenAICodexUsageSnapshot{PrimaryWindowMinutes: &pPaid, SecondaryWindowMinutes: &sPaid}, now)
+	require.False(t, dppsFilterCodexFreeTierUpdate(42, paid2, &pPaid))
+	_, hasFlag = paid2["codex_free_tier_detected"]
+	require.False(t, hasFlag)
+
+	// Transition paid -> free retains flag and triggers sync/warn.
+	pFree, sFree := 43200, 0
+	free1 := buildCodexUsageExtraUpdates(&OpenAICodexUsageSnapshot{PrimaryWindowMinutes: &pFree, SecondaryWindowMinutes: &sFree}, now)
+	require.True(t, dppsFilterCodexFreeTierUpdate(42, free1, &pFree))
+	require.Equal(t, true, free1["codex_free_tier_detected"])
+
+	// Steady-state free omits flag (no WARN spam, no GetByID, no scheduler_outbox storm).
+	free2 := buildCodexUsageExtraUpdates(&OpenAICodexUsageSnapshot{PrimaryWindowMinutes: &pFree, SecondaryWindowMinutes: &sFree}, now)
+	require.False(t, dppsFilterCodexFreeTierUpdate(42, free2, &pFree))
+	_, hasFlag = free2["codex_free_tier_detected"]
+	require.False(t, hasFlag)
+
+	// Recovery free -> paid retains flag=false so scheduler re-enables account.
+	paid3 := buildCodexUsageExtraUpdates(&OpenAICodexUsageSnapshot{PrimaryWindowMinutes: &pPaid, SecondaryWindowMinutes: &sPaid}, now)
+	require.False(t, dppsFilterCodexFreeTierUpdate(42, paid3, &pPaid))
+	require.Equal(t, false, paid3["codex_free_tier_detected"])
+
+	// Re-downgrade paid -> free fires again.
+	free3 := buildCodexUsageExtraUpdates(&OpenAICodexUsageSnapshot{PrimaryWindowMinutes: &pFree, SecondaryWindowMinutes: &sFree}, now)
+	require.True(t, dppsFilterCodexFreeTierUpdate(42, free3, &pFree))
+	require.Equal(t, true, free3["codex_free_tier_detected"])
 }
 
 func TestDPPSPersistentReasoningPassthroughPreserved(t *testing.T) {

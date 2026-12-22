@@ -68,6 +68,8 @@ type DppsSeat struct {
 	SchedulingThreshold *int `json:"scheduling_threshold"`
 	// AutoPause reports independent 5-hour and weekly OpenAI quota auto-pause configuration and live pause state.
 	AutoPause *DppsSeatAutoPause `json:"auto_pause,omitempty"`
+	// FreeTierDetected reports whether the account is currently identified as Free-tier (excluded from paid models).
+	FreeTierDetected bool `json:"free_tier_detected,omitempty"`
 }
 
 // DppsSetSeatThresholdResult is returned by PUT /api/v1/dpps/seats/:id/scheduling-threshold.
@@ -571,6 +573,7 @@ func dppsAccountToSeatWithDefaults(acc *Account, defaults OpsOpenAIAccountQuotaA
 		PausedUntil:           pausedUntil,
 		SchedulingThreshold:   schedulingThreshold,
 		AutoPause:             &autoPause,
+		FreeTierDetected:      isOpenAICodexFreeTierAccount(acc),
 		ID:                    acc.ID,
 		Name:                  acc.Name,
 		Status:                acc.Status,

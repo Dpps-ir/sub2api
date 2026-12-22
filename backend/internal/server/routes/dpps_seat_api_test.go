@@ -1473,7 +1473,7 @@ func TestSeatAPI_NeverReturnsCredentials(t *testing.T) {
 		"id": {}, "name": {}, "status": {}, "schedulable": {}, "groups": {},
 		"used_percent_5h": {}, "reset_at_5h": {}, "used_percent_7d": {}, "reset_at_7d": {},
 		"created_at": {}, "last_error_class": {}, "subscription_expires_at": {},
-		"paused_until": {}, "scheduling_threshold": {}, "auto_pause": {},
+		"paused_until": {}, "scheduling_threshold": {}, "auto_pause": {}, "free_tier_detected": {},
 	}
 	var listEnv struct {
 		Code int `json:"code"`

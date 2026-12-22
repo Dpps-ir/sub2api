@@ -1123,10 +1123,7 @@ func buildCodexUsageExtraUpdates(snapshot *OpenAICodexUsageSnapshot, fallbackNow
 	if normalized := snapshot.Normalize(); normalized != nil {
 		if normalized.IsFreeTierWindow {
 			updates["codex_free_tier_detected"] = true
-			slog.Warn("openai_codex_free_tier_window_detected",
-				"primary_window_minutes", *snapshot.PrimaryWindowMinutes,
-			)
-		} else {
+		} else if snapshot.PrimaryWindowMinutes != nil || snapshot.SecondaryWindowMinutes != nil {
 			updates["codex_free_tier_detected"] = false
 		}
 		if normalized.Used5hPercent != nil {
@@ -1172,13 +1169,14 @@ func (s *OpenAIGatewayService) updateCodexUsageSnapshot(ctx context.Context, acc
 	}
 
 	now := time.Now()
+	if !s.getCodexSnapshotThrottle().Allow(accountID, now) {
+		return
+	}
 	updates := buildCodexUsageExtraUpdates(snapshot, now)
 	if len(updates) == 0 {
 		return
 	}
-	if !s.getCodexSnapshotThrottle().Allow(accountID, now) {
-		return
-	}
+	transitionedToFree := dppsFilterCodexFreeTierUpdate(accountID, updates, snapshot.PrimaryWindowMinutes) // DPPS hook
 
 	go func() {
 		updateCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -1186,14 +1184,14 @@ func (s *OpenAIGatewayService) updateCodexUsageSnapshot(ctx context.Context, acc
 		if err := s.accountRepo.UpdateExtra(updateCtx, accountID, updates); err == nil {
 			notifyOpenAIAutoReset(accountID)
 			DppsEmitSeatUsageFromExtra(updateCtx, accountID, updates) // DPPS hook
-			if flagged, ok := updates["codex_free_tier_detected"].(bool); ok && flagged {
+			if transitionedToFree {
 				s.syncFreeTierPlanType(updateCtx, accountID)
 			}
 		}
 	}()
 }
 
-// syncFreeTierPlanType updates plan_type from "plus" to "free" immediately when
+// syncFreeTierPlanType updates plan_type to "free" immediately when
 // a live 30-day Codex rate-limit window reveals a silent downgrade before JWT refresh.
 func (s *OpenAIGatewayService) syncFreeTierPlanType(ctx context.Context, accountID int64) {
 	if s == nil || s.accountRepo == nil || accountID <= 0 {
@@ -1204,7 +1202,7 @@ func (s *OpenAIGatewayService) syncFreeTierPlanType(ctx context.Context, account
 		return
 	}
 	currentPlan := strings.ToLower(strings.TrimSpace(acc.GetCredential("plan_type")))
-	if currentPlan != "plus" {
+	if currentPlan == "free" {
 		return
 	}
 	creds := shallowCopyMap(acc.Credentials)

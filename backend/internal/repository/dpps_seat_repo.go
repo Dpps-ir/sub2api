@@ -69,6 +69,7 @@ func (r *dppsSeatRepository) ListOpenAIOAuthSeats(ctx context.Context) ([]servic
 			COALESCE(error_message, ''),
 			COALESCE((credentials -> 'subscription_expires_at')::text, ''),
 			COALESCE((credentials -> 'account_scheduling_threshold')::text, ''),
+			COALESCE((credentials -> 'plan_type')::text, ''),
 			temp_unschedulable_until,
 			COALESCE(temp_unschedulable_reason, '')
 		FROM accounts
@@ -121,6 +122,7 @@ func (r *dppsSeatRepository) GetOpenAIOAuthSeatByID(ctx context.Context, account
 			COALESCE(error_message, ''),
 			COALESCE((credentials -> 'subscription_expires_at')::text, ''),
 			COALESCE((credentials -> 'account_scheduling_threshold')::text, ''),
+			COALESCE((credentials -> 'plan_type')::text, ''),
 			temp_unschedulable_until,
 			COALESCE(temp_unschedulable_reason, '')
 		FROM accounts
@@ -764,10 +766,11 @@ func dppsScanSeatAccountRow(rows *sql.Rows) (service.Account, error) {
 	var (
 		acc        service.Account
 		extraRaw   string
-		subExpRaw  string
-		thrRaw     string
-		pausedAt   sql.NullTime
-		tempReason string
+		subExpRaw   string
+		thrRaw      string
+		planTypeRaw string
+		pausedAt    sql.NullTime
+		tempReason  string
 	)
 	if err := rows.Scan(
 		&acc.ID,
@@ -781,6 +784,7 @@ func dppsScanSeatAccountRow(rows *sql.Rows) (service.Account, error) {
 		&acc.ErrorMessage,
 		&subExpRaw,
 		&thrRaw,
+		&planTypeRaw,
 		&pausedAt,
 		&tempReason,
 	); err != nil {
@@ -799,9 +803,9 @@ func dppsScanSeatAccountRow(rows *sql.Rows) (service.Account, error) {
 		acc.Extra = extra
 	}
 
-	// D-312: only these two credential keys leave the SELECT: the subscription date and the numeric per-account
-	// pause override. Every other credential key stays in the database.
-	for key, raw := range map[string]string{"subscription_expires_at": subExpRaw, "account_scheduling_threshold": thrRaw} {
+	// D-312: only these three non-secret credential keys leave the SELECT: the subscription date, the numeric
+	// per-account pause override, and the plan_type enum (used solely to compute FreeTierDetected; never serialized).
+	for key, raw := range map[string]string{"subscription_expires_at": subExpRaw, "account_scheduling_threshold": thrRaw, "plan_type": planTypeRaw} {
 		trimmed := strings.TrimSpace(raw)
 		if trimmed == "" || trimmed == "null" {
 			continue

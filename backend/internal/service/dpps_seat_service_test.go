@@ -376,7 +376,7 @@ func TestDppsSeatService_ListAndGetSeatsAllowlistAndNormalization(t *testing.T) 
 	allowedKeys := map[string]struct{}{
 		"id": {}, "name": {}, "status": {}, "schedulable": {}, "groups": {},
 		"used_percent_5h": {}, "reset_at_5h": {}, "used_percent_7d": {}, "reset_at_7d": {},
-		"created_at": {}, "last_error_class": {}, "subscription_expires_at": {}, "paused_until": {}, "scheduling_threshold": {}, "auto_pause": {},
+		"created_at": {}, "last_error_class": {}, "subscription_expires_at": {}, "paused_until": {}, "scheduling_threshold": {}, "auto_pause": {}, "free_tier_detected": {},
 	}
 	for _, item := range decoded {
 		for k := range item {
