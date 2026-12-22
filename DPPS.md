@@ -101,7 +101,9 @@ Backend, other:
 | `internal/service/channel_service.go` | 4 | `dppsAfterChannelCreate`, `dppsAfterChannelUpdate`; `Delete`: `dppsBeforeChannelDelete` and `dppsDone()` |
 | `internal/service/admin_user.go` | 1 | `DppsEmitBalanceChangedIfDiff` |
 | `internal/service/api_key_service.go` | 1 | `DppsEmitKeyUpdated` |
-| `internal/service/openai_gateway_usage.go` | 1 | `DppsEmitSeatUsageFromExtra` |
+| `internal/service/openai_gateway_usage.go` | 6 | `DppsEmitSeatUsageFromExtra`, `DppsFutureGPT6PlusKnownFamily` in `openAISubscriptionLongContextExempt`, plus free-tier tracker hooks (`dppsEnsureFreeTierSeeded`, `dppsFilterCodexFreeTierUpdate`, `dppsGlobalFreeTierTracker.Commit`, `dppsSyncFreeTierPlanType` / `dppsClearFreeTierPlanType`) from `dpps_codex_free_tier_tracker.go` |
+| `internal/service/ratelimit_service.go` | 6 | Free-tier tracker hooks in `persistOpenAICodexSnapshot` (`dppsGlobalFreeTierTracker.Lookup`/`SeedIfUnknown`/`Commit`, `dppsFilterCodexFreeTierUpdate`, `dppsSyncFreeTierPlanType`, `dppsClearFreeTierPlanType`) |
+| `internal/pkg/redissession/store.go` | new | Redis-backed OAuth `SessionStore` shared by OpenAI, Claude, Gemini, and Antigravity OAuth services (3s bounded Redis ops, `sync.Once` `Stop()`, wired in `internal/service/wire.go`) |
 | `internal/service/ops_alert_evaluator_service.go` | 2 | `DppsEmitAlertFromEvent` (fired, resolved) |
 | `internal/service/pricing_service.go` | 5 | `dppsOldPricing := s.pricingData` and `s.dppsPricesCustomReloaded(...)` in `reloadCustomPricingLayers`; the same pair with `s.dppsPricesLoaded(...)` in `loadPricingData`; `dppsLookupFutureGPT6PlusPricing` for GPT-6.3+ |
 | `internal/pkg/openai/constants.go` | 4 | `gpt-6.3-astra` in `DefaultModels`; `DppsFutureGPT6PlusBaseInstructions`, `DppsIsFutureGPT6PlusModel` in `RequiresResponsesForToolCalls`, `DppsValidateFutureGPT6PlusReasoningEffort` |
@@ -169,7 +171,7 @@ It never pushes. It does:
    (same as `go generate ./cmd/server` when `go.sum` already lists `google/subcommands`),
    then `git checkout go.mod go.sum` if wire touched them; then `git add` and `git rebase --continue`;
 5. checks that the number of hook lines did not drop, runs `go build ./...`, `go vet` on our
-   packages, our unit tests (`-tags unit -run 'Dpps|TestProvideCleanup...'`, which includes the
+   packages, our unit tests (`-tags unit -run '(?i)dpps|TestProvideCleanup...'`, which includes the
    wire check) and, when `frontend/node_modules` exists, `vue-tsc --noEmit` and our vitest specs
    plus the i18n and router specs;
 6. prints `git push --force-with-lease origin dpps` for you to run.
