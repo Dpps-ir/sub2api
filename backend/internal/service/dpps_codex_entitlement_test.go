@@ -139,94 +139,121 @@ func TestDPPSFreeTierTrackerAndMissingHeaders(t *testing.T) {
 	persistedFreeRepo := &freeTierSyncRepoStub{
 		acc: &Account{
 			ID: 101, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Status: StatusActive,
-			Extra: map[string]any{"codex_free_tier_detected": true},
+			Credentials: map[string]any{"plan_type": "free"},
+			Extra:       map[string]any{"codex_free_tier_detected": true},
 		},
 	}
 	require.True(t, dppsEnsureFreeTierSeeded(context.Background(), persistedFreeRepo, 101))
 	restartPaid := buildCodexUsageExtraUpdates(&OpenAICodexUsageSnapshot{PrimaryWindowMinutes: &pPaid, SecondaryWindowMinutes: &sPaid}, now)
-	obs, has, tr := dppsFilterCodexFreeTierUpdate(101, restartPaid, &pPaid, true)
+	obs, wrote, trFree, trPaid := dppsFilterCodexFreeTierUpdate(101, restartPaid, &pPaid, true)
 	require.False(t, obs)
-	require.True(t, has)
-	require.False(t, tr)
+	require.True(t, wrote)
+	require.False(t, trFree)
+	require.True(t, trPaid)
 	require.Equal(t, false, restartPaid["codex_free_tier_detected"], "cold restart must clear persisted free flag on paid recovery")
 	dppsGlobalFreeTierTracker.Commit(101, obs)
+	dppsClearFreeTierPlanType(context.Background(), persistedFreeRepo, 101)
+	require.Equal(t, "", persistedFreeRepo.bulkCreds["plan_type"])
 
 	// P1-01 (GetByID failure): unseeded cold state MUST fail open and keep flag=false.
 	dppsGlobalFreeTierTracker.Reset()
 	errRepo := &freeTierSyncRepoStub{getErr: errors.New("db down")}
 	require.False(t, dppsEnsureFreeTierSeeded(context.Background(), errRepo, 102))
 	failOpenPaid := buildCodexUsageExtraUpdates(&OpenAICodexUsageSnapshot{PrimaryWindowMinutes: &pPaid, SecondaryWindowMinutes: &sPaid}, now)
-	_, has, _ = dppsFilterCodexFreeTierUpdate(102, failOpenPaid, &pPaid, false)
-	require.True(t, has)
+	_, wrote, _, _ = dppsFilterCodexFreeTierUpdate(102, failOpenPaid, &pPaid, false)
+	require.True(t, wrote)
 	require.Equal(t, false, failOpenPaid["codex_free_tier_detected"])
 
 	// P1-02: Failed UpdateExtra MUST NOT advance cached state; retry keeps flag.
 	dppsGlobalFreeTierTracker.Reset()
 	dppsGlobalFreeTierTracker.SeedIfUnknown(42, false)
 	paid1 := buildCodexUsageExtraUpdates(&OpenAICodexUsageSnapshot{PrimaryWindowMinutes: &pPaid, SecondaryWindowMinutes: &sPaid}, now)
-	obs, has, tr = dppsFilterCodexFreeTierUpdate(42, paid1, &pPaid, true)
+	obs, wrote, trFree, trPaid = dppsFilterCodexFreeTierUpdate(42, paid1, &pPaid, true)
 	require.False(t, obs)
-	require.True(t, has)
-	require.False(t, tr)
+	require.False(t, wrote, "steady-state paid must return wroteFlag=false so delayed writes cannot clobber concurrent commits")
+	require.False(t, trFree)
+	require.False(t, trPaid)
 	_, hasFlag = paid1["codex_free_tier_detected"]
 	require.False(t, hasFlag, "steady-state paid seeded false omits flag")
 
 	// Transition paid -> free retains flag, does NOT commit until Commit() is called.
 	freeAttempt1 := buildCodexUsageExtraUpdates(&OpenAICodexUsageSnapshot{PrimaryWindowMinutes: &pFree, SecondaryWindowMinutes: &sFree}, now)
-	obs, has, tr = dppsFilterCodexFreeTierUpdate(42, freeAttempt1, &pFree, true)
+	obs, wrote, trFree, trPaid = dppsFilterCodexFreeTierUpdate(42, freeAttempt1, &pFree, true)
 	require.True(t, obs)
-	require.True(t, has)
-	require.True(t, tr)
+	require.True(t, wrote)
+	require.True(t, trFree)
+	require.False(t, trPaid)
 	require.Equal(t, true, freeAttempt1["codex_free_tier_detected"])
 	// Simulate failed UpdateExtra (no Commit): next attempt MUST still retain flag=true.
 	freeAttempt2 := buildCodexUsageExtraUpdates(&OpenAICodexUsageSnapshot{PrimaryWindowMinutes: &pFree, SecondaryWindowMinutes: &sFree}, now)
-	obs, has, tr = dppsFilterCodexFreeTierUpdate(42, freeAttempt2, &pFree, true)
+	obs, wrote, trFree, trPaid = dppsFilterCodexFreeTierUpdate(42, freeAttempt2, &pFree, true)
 	require.True(t, obs)
-	require.True(t, has)
-	require.True(t, tr)
+	require.True(t, wrote)
+	require.True(t, trFree)
+	require.False(t, trPaid)
 	require.Equal(t, true, freeAttempt2["codex_free_tier_detected"])
 	// Now DB write succeeds: Commit.
 	dppsGlobalFreeTierTracker.Commit(42, obs)
 
-	// Steady-state free omits flag (no WARN spam, no GetByID, no scheduler_outbox storm).
+	// Steady-state free omits flag and returns wroteFlag=false (no WARN spam, no outbox storm, no clobber).
 	freeSteady := buildCodexUsageExtraUpdates(&OpenAICodexUsageSnapshot{PrimaryWindowMinutes: &pFree, SecondaryWindowMinutes: &sFree}, now)
-	obs, has, tr = dppsFilterCodexFreeTierUpdate(42, freeSteady, &pFree, true)
+	obs, wrote, trFree, trPaid = dppsFilterCodexFreeTierUpdate(42, freeSteady, &pFree, true)
 	require.True(t, obs)
-	require.True(t, has)
-	require.False(t, tr)
+	require.False(t, wrote)
+	require.False(t, trFree)
+	require.False(t, trPaid)
 	_, hasFlag = freeSteady["codex_free_tier_detected"]
 	require.False(t, hasFlag)
 
 	// Recovery free -> paid retains flag=false; without Commit, retry still retains flag=false.
 	paidRec1 := buildCodexUsageExtraUpdates(&OpenAICodexUsageSnapshot{PrimaryWindowMinutes: &pPaid, SecondaryWindowMinutes: &sPaid}, now)
-	_, has, tr = dppsFilterCodexFreeTierUpdate(42, paidRec1, &pPaid, true)
-	require.True(t, has)
-	require.False(t, tr)
+	_, wrote, trFree, trPaid = dppsFilterCodexFreeTierUpdate(42, paidRec1, &pPaid, true)
+	require.True(t, wrote)
+	require.False(t, trFree)
+	require.True(t, trPaid)
 	require.Equal(t, false, paidRec1["codex_free_tier_detected"])
 	paidRec2 := buildCodexUsageExtraUpdates(&OpenAICodexUsageSnapshot{PrimaryWindowMinutes: &pPaid, SecondaryWindowMinutes: &sPaid}, now)
-	obs, has, _ = dppsFilterCodexFreeTierUpdate(42, paidRec2, &pPaid, true)
-	require.True(t, has)
+	obs, wrote, _, trPaid = dppsFilterCodexFreeTierUpdate(42, paidRec2, &pPaid, true)
+	require.True(t, wrote)
+	require.True(t, trPaid)
 	require.Equal(t, false, paidRec2["codex_free_tier_detected"])
 	dppsGlobalFreeTierTracker.Commit(42, obs)
 
 	// Re-downgrade paid -> free fires again.
 	free3 := buildCodexUsageExtraUpdates(&OpenAICodexUsageSnapshot{PrimaryWindowMinutes: &pFree, SecondaryWindowMinutes: &sFree}, now)
-	_, has, tr = dppsFilterCodexFreeTierUpdate(42, free3, &pFree, true)
-	require.True(t, has)
-	require.True(t, tr)
+	_, wrote, trFree, trPaid = dppsFilterCodexFreeTierUpdate(42, free3, &pFree, true)
+	require.True(t, wrote)
+	require.True(t, trFree)
+	require.False(t, trPaid)
 	require.Equal(t, true, free3["codex_free_tier_detected"])
 
 	// Restart while already free: seeded true suppresses WARN spam and outbox churn.
 	dppsGlobalFreeTierTracker.Reset()
 	require.True(t, dppsEnsureFreeTierSeeded(context.Background(), persistedFreeRepo, 101))
 	freeRestart := buildCodexUsageExtraUpdates(&OpenAICodexUsageSnapshot{PrimaryWindowMinutes: &pFree, SecondaryWindowMinutes: &sFree}, now)
-	_, has, tr = dppsFilterCodexFreeTierUpdate(101, freeRestart, &pFree, true)
-	require.True(t, has)
-	require.False(t, tr)
+	_, wrote, trFree, trPaid = dppsFilterCodexFreeTierUpdate(101, freeRestart, &pFree, true)
+	require.False(t, wrote)
+	require.False(t, trFree)
+	require.False(t, trPaid)
 	_, hasFlag = freeRestart["codex_free_tier_detected"]
 	require.False(t, hasFlag)
 
-	// SeedIfUnknown never overwrites an already-committed live transition.
+	// Cross-pod staleness TTL refresh: stale false entry expires after TTL and re-seeds DB true so paid recovery writes false.
+	dppsGlobalFreeTierTracker.Reset()
+	fakeClock := now
+	dppsGlobalFreeTierTracker.nowFn = func() time.Time { return fakeClock }
+	dppsGlobalFreeTierTracker.Commit(101, false)
+	fakeClock = fakeClock.Add(dppsFreeTierCacheTTL + time.Second)
+	_, stillKnown := dppsGlobalFreeTierTracker.Lookup(101)
+	require.False(t, stillKnown, "expired cache entry must force DB re-seed")
+	require.True(t, dppsEnsureFreeTierSeeded(context.Background(), persistedFreeRepo, 101))
+	ttlPaid := buildCodexUsageExtraUpdates(&OpenAICodexUsageSnapshot{PrimaryWindowMinutes: &pPaid, SecondaryWindowMinutes: &sPaid}, fakeClock)
+	_, wrote, _, trPaid = dppsFilterCodexFreeTierUpdate(101, ttlPaid, &pPaid, true)
+	require.True(t, wrote)
+	require.True(t, trPaid)
+	require.Equal(t, false, ttlPaid["codex_free_tier_detected"])
+
+	// SeedIfUnknown never overwrites an already-committed fresh live transition.
 	dppsGlobalFreeTierTracker.Reset()
 	dppsGlobalFreeTierTracker.Commit(200, true)
 	dppsGlobalFreeTierTracker.SeedIfUnknown(200, false)

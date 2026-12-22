@@ -1876,20 +1876,23 @@ func (s *RateLimitService) persistOpenAICodexSnapshot(ctx context.Context, accou
 	if len(updates) == 0 {
 		return
 	}
-	seeded := account.Extra != nil // DPPS hook
-	if seeded {
+	_, seeded := dppsGlobalFreeTierTracker.Lookup(account.ID) // DPPS hook
+	if !seeded && account.Extra != nil {
 		dppsGlobalFreeTierTracker.SeedIfUnknown(account.ID, dppsAccountFreeTierFlag(account)) // DPPS hook
+		seeded = true
 	}
-	observedFree, hasFlag, transitionedToFree := dppsFilterCodexFreeTierUpdate(account.ID, updates, snapshot.PrimaryWindowMinutes, seeded) // DPPS hook
+	observedFree, wroteFlag, transitionedToFree, transitionedToPaid := dppsFilterCodexFreeTierUpdate(account.ID, updates, snapshot.PrimaryWindowMinutes, seeded) // DPPS hook
 	if err := s.accountRepo.UpdateExtra(ctx, account.ID, updates); err != nil {
 		slog.Warn("openai_codex_snapshot_persist_failed", "account_id", account.ID, "error", err)
 		return
 	}
-	if hasFlag {
+	if wroteFlag {
 		dppsGlobalFreeTierTracker.Commit(account.ID, observedFree) // DPPS hook
 	}
 	if transitionedToFree {
 		dppsSyncFreeTierPlanType(ctx, s.accountRepo, account.ID) // DPPS hook
+	} else if transitionedToPaid {
+		dppsClearFreeTierPlanType(ctx, s.accountRepo, account.ID) // DPPS hook
 	}
 	notifyOpenAIAutoReset(account.ID)
 }

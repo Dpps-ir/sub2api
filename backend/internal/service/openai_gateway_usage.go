@@ -1179,15 +1179,17 @@ func (s *OpenAIGatewayService) updateCodexUsageSnapshot(ctx context.Context, acc
 		updateCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		seeded := dppsEnsureFreeTierSeeded(updateCtx, s.accountRepo, accountID) // DPPS hook
-		observedFree, hasFlag, transitionedToFree := dppsFilterCodexFreeTierUpdate(accountID, updates, snapshot.PrimaryWindowMinutes, seeded) // DPPS hook
+		observedFree, wroteFlag, transitionedToFree, transitionedToPaid := dppsFilterCodexFreeTierUpdate(accountID, updates, snapshot.PrimaryWindowMinutes, seeded) // DPPS hook
 		if err := s.accountRepo.UpdateExtra(updateCtx, accountID, updates); err == nil {
-			if hasFlag {
+			if wroteFlag {
 				dppsGlobalFreeTierTracker.Commit(accountID, observedFree) // DPPS hook
 			}
 			notifyOpenAIAutoReset(accountID)
 			DppsEmitSeatUsageFromExtra(updateCtx, accountID, updates) // DPPS hook
 			if transitionedToFree {
 				s.syncFreeTierPlanType(updateCtx, accountID)
+			} else if transitionedToPaid {
+				dppsClearFreeTierPlanType(updateCtx, s.accountRepo, accountID) // DPPS hook
 			}
 		}
 	}()
