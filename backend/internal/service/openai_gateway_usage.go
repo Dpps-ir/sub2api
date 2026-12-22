@@ -7,7 +7,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log/slog"
 	"net/http"
 	"strconv"
 	"strings"
@@ -1123,7 +1122,7 @@ func buildCodexUsageExtraUpdates(snapshot *OpenAICodexUsageSnapshot, fallbackNow
 	if normalized := snapshot.Normalize(); normalized != nil {
 		if normalized.IsFreeTierWindow {
 			updates["codex_free_tier_detected"] = true
-		} else if snapshot.PrimaryWindowMinutes != nil || snapshot.SecondaryWindowMinutes != nil {
+		} else if (snapshot.PrimaryWindowMinutes != nil && *snapshot.PrimaryWindowMinutes > 0) || (snapshot.SecondaryWindowMinutes != nil && *snapshot.SecondaryWindowMinutes > 0) {
 			updates["codex_free_tier_detected"] = false
 		}
 		if normalized.Used5hPercent != nil {
@@ -1176,12 +1175,15 @@ func (s *OpenAIGatewayService) updateCodexUsageSnapshot(ctx context.Context, acc
 	if len(updates) == 0 {
 		return
 	}
-	transitionedToFree := dppsFilterCodexFreeTierUpdate(accountID, updates, snapshot.PrimaryWindowMinutes) // DPPS hook
-
 	go func() {
 		updateCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
+		seeded := dppsEnsureFreeTierSeeded(updateCtx, s.accountRepo, accountID) // DPPS hook
+		observedFree, hasFlag, transitionedToFree := dppsFilterCodexFreeTierUpdate(accountID, updates, snapshot.PrimaryWindowMinutes, seeded) // DPPS hook
 		if err := s.accountRepo.UpdateExtra(updateCtx, accountID, updates); err == nil {
+			if hasFlag {
+				dppsGlobalFreeTierTracker.Commit(accountID, observedFree) // DPPS hook
+			}
 			notifyOpenAIAutoReset(accountID)
 			DppsEmitSeatUsageFromExtra(updateCtx, accountID, updates) // DPPS hook
 			if transitionedToFree {
@@ -1194,27 +1196,10 @@ func (s *OpenAIGatewayService) updateCodexUsageSnapshot(ctx context.Context, acc
 // syncFreeTierPlanType updates plan_type to "free" immediately when
 // a live 30-day Codex rate-limit window reveals a silent downgrade before JWT refresh.
 func (s *OpenAIGatewayService) syncFreeTierPlanType(ctx context.Context, accountID int64) {
-	if s == nil || s.accountRepo == nil || accountID <= 0 {
+	if s == nil {
 		return
 	}
-	acc, err := s.accountRepo.GetByID(ctx, accountID)
-	if err != nil || acc == nil || acc.Platform != PlatformOpenAI || !acc.IsOpenAIOAuth() || acc.IsCredentialShadow() {
-		return
-	}
-	currentPlan := strings.ToLower(strings.TrimSpace(acc.GetCredential("plan_type")))
-	if currentPlan == "free" {
-		return
-	}
-	creds := shallowCopyMap(acc.Credentials)
-	if creds == nil {
-		creds = make(map[string]any, 1)
-	}
-	creds["plan_type"] = "free"
-	if err := persistAccountCredentials(ctx, s.accountRepo, acc, creds); err != nil {
-		slog.Warn("openai_codex_plan_type_downgrade_sync_failed", "account_id", accountID, "err", err)
-		return
-	}
-	slog.Warn("openai_codex_plan_type_downgraded_to_free", "account_id", accountID, "previous_plan_type", currentPlan)
+	dppsSyncFreeTierPlanType(ctx, s.accountRepo, accountID) // DPPS hook
 }
 
 func (s *OpenAIGatewayService) UpdateCodexUsageSnapshotFromHeaders(ctx context.Context, accountID int64, headers http.Header) {

@@ -1,14 +1,24 @@
 package service
 
 import (
+	"context"
 	"log/slog"
+	"strings"
 	"sync"
 )
 
-// dppsCodexFreeTierTracker tracks the last observed Free-tier state per account
-// so steady-state Codex responses do not emit WARN log spam, redundant GetByID
-// reads, or scheduler_outbox write amplification (codex_free_tier_detected is
-// intentionally scheduler-affecting on real transitions).
+// dppsCodexFreeTierTracker caches the last DB-persisted Free-tier flag per
+// account so steady-state Codex responses do not emit WARN log spam, redundant
+// GetByID reads, or scheduler_outbox write amplification
+// (codex_free_tier_detected is intentionally scheduler-affecting on real
+// transitions).
+//
+// Invariants:
+//  1. Cold entries MUST be seeded from authoritative persisted state (DB via
+//     GetByID, or a caller-held Account.Extra) before suppressing a recovery
+//     write (false). If seeding fails, fail open (keep the flag, do not commit).
+//  2. State is committed ONLY after accountRepo.UpdateExtra succeeds, so a
+//     transient DB error never drops a transition.
 type dppsCodexFreeTierTracker struct {
 	mu    sync.Mutex
 	state map[int64]bool
@@ -18,20 +28,38 @@ var dppsGlobalFreeTierTracker = &dppsCodexFreeTierTracker{
 	state: make(map[int64]bool),
 }
 
-// Record records isFree for accountID and returns whether the state was
-// previously known, its previous value, and whether it changed.
-func (t *dppsCodexFreeTierTracker) Record(accountID int64, isFree bool) (prevKnown, prevFree, changed bool) {
+// Lookup returns the cached persisted Free-tier flag for accountID.
+func (t *dppsCodexFreeTierTracker) Lookup(accountID int64) (persistedFree, known bool) {
 	if t == nil || accountID <= 0 {
-		return false, false, false
+		return false, false
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	prevFree, prevKnown = t.state[accountID]
-	t.state[accountID] = isFree
-	if !prevKnown {
-		return false, false, isFree
+	persistedFree, known = t.state[accountID]
+	return persistedFree, known
+}
+
+// SeedIfUnknown records persistedFree only when accountID has no entry yet,
+// preventing a stale read from overwriting a newer committed transition.
+func (t *dppsCodexFreeTierTracker) SeedIfUnknown(accountID int64, persistedFree bool) {
+	if t == nil || accountID <= 0 {
+		return
 	}
-	return true, prevFree, prevFree != isFree
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if _, exists := t.state[accountID]; !exists {
+		t.state[accountID] = persistedFree
+	}
+}
+
+// Commit records isFree after UpdateExtra has succeeded.
+func (t *dppsCodexFreeTierTracker) Commit(accountID int64, isFree bool) {
+	if t == nil || accountID <= 0 {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.state[accountID] = isFree
 }
 
 // Reset clears tracked state (intended for unit tests).
@@ -44,39 +72,113 @@ func (t *dppsCodexFreeTierTracker) Reset() {
 	clear(t.state)
 }
 
-// dppsFilterCodexFreeTierUpdate strips codex_free_tier_detected from steady-state
-// updates so routine writes stay scheduler-neutral. It returns transitionedToFree=true
-// when the account newly entered Free-tier state on this observation.
-func dppsFilterCodexFreeTierUpdate(accountID int64, updates map[string]any, primaryWindowMinutes *int) (transitionedToFree bool) {
-	if len(updates) == 0 || accountID <= 0 {
+func dppsAccountFreeTierFlag(acc *Account) bool {
+	if acc == nil || acc.Extra == nil {
 		return false
+	}
+	flagged, ok := acc.Extra["codex_free_tier_detected"].(bool)
+	return ok && flagged
+}
+
+// dppsEnsureFreeTierSeeded loads the authoritative DB codex_free_tier_detected
+// flag once per account per pod lifetime. On GetByID failure it returns false
+// so the caller fails open (keeps the flag in updates and skips Commit).
+func dppsEnsureFreeTierSeeded(ctx context.Context, repo AccountRepository, accountID int64) bool {
+	if accountID <= 0 {
+		return false
+	}
+	if _, known := dppsGlobalFreeTierTracker.Lookup(accountID); known {
+		return true
+	}
+	if repo == nil {
+		return false
+	}
+	acc, err := repo.GetByID(ctx, accountID)
+	if err != nil || acc == nil {
+		return false
+	}
+	dppsGlobalFreeTierTracker.SeedIfUnknown(accountID, dppsAccountFreeTierFlag(acc))
+	return true
+}
+
+// dppsFilterCodexFreeTierUpdate strips codex_free_tier_detected from steady-state
+// updates so routine writes stay scheduler-neutral without mutating the tracker
+// cache. Callers MUST invoke dppsGlobalFreeTierTracker.Commit(accountID,
+// observedFree) only after UpdateExtra succeeds when hasFlag.
+func dppsFilterCodexFreeTierUpdate(accountID int64, updates map[string]any, primaryWindowMinutes *int, seeded bool) (observedFree, hasFlag, transitionedToFree bool) {
+	if len(updates) == 0 || accountID <= 0 {
+		return false, false, false
 	}
 	isFree, present := updates["codex_free_tier_detected"].(bool)
 	if !present {
-		return false
+		return false, false, false
 	}
-	prevKnown, prevFree, changed := dppsGlobalFreeTierTracker.Record(accountID, isFree)
+	if !seeded {
+		// Unseeded cold state: fail open so a recovery (true->false) or
+		// downgrade (false->true) is never suppressed.
+		if isFree {
+			dppsWarnFreeTierDetected(accountID, primaryWindowMinutes)
+			return true, true, true
+		}
+		return false, true, false
+	}
+	prevFree, prevKnown := dppsGlobalFreeTierTracker.Lookup(accountID)
+	if !prevKnown {
+		if isFree {
+			dppsWarnFreeTierDetected(accountID, primaryWindowMinutes)
+			return true, true, true
+		}
+		return false, true, false
+	}
 	if isFree {
-		if !prevKnown || !prevFree {
-			pwin := 0
-			if primaryWindowMinutes != nil {
-				pwin = *primaryWindowMinutes
-			}
-			slog.Warn("openai_codex_free_tier_window_detected",
-				"account_id", accountID,
-				"primary_window_minutes", pwin,
-			)
-			return true
+		if !prevFree {
+			dppsWarnFreeTierDetected(accountID, primaryWindowMinutes)
+			return true, true, true
 		}
 		// Steady-state Free seat: omit flag so UpdateExtra stays scheduler-neutral.
 		delete(updates, "codex_free_tier_detected")
-		return false
+		return true, true, false
 	}
 	// Recovery from Free -> paid must remain in updates so the scheduler re-enables the seat.
-	if prevKnown && changed {
-		return false
+	if prevFree {
+		return false, true, false
 	}
-	// Steady-state or newly-seen paid seat: omit flag so UpdateExtra stays scheduler-neutral.
+	// Steady-state paid seat: omit flag so UpdateExtra stays scheduler-neutral.
 	delete(updates, "codex_free_tier_detected")
-	return false
+	return false, true, false
+}
+
+func dppsWarnFreeTierDetected(accountID int64, primaryWindowMinutes *int) {
+	pwin := 0
+	if primaryWindowMinutes != nil {
+		pwin = *primaryWindowMinutes
+	}
+	slog.Warn("openai_codex_free_tier_window_detected",
+		"account_id", accountID,
+		"primary_window_minutes", pwin,
+	)
+}
+
+// dppsSyncFreeTierPlanType performs a targeted single-key JSONB merge to set
+// credentials.plan_type="free" without clobbering concurrent OAuth token
+// rotations (unlike full-map UpdateCredentials).
+func dppsSyncFreeTierPlanType(ctx context.Context, repo AccountRepository, accountID int64) {
+	if repo == nil || accountID <= 0 {
+		return
+	}
+	acc, err := repo.GetByID(ctx, accountID)
+	if err != nil || acc == nil || acc.Platform != PlatformOpenAI || !acc.IsOpenAIOAuth() || acc.IsCredentialShadow() {
+		return
+	}
+	currentPlan := strings.ToLower(strings.TrimSpace(acc.GetCredential("plan_type")))
+	if currentPlan == "free" {
+		return
+	}
+	if _, err := repo.BulkUpdate(ctx, []int64{accountID}, AccountBulkUpdate{
+		Credentials: map[string]any{"plan_type": "free"},
+	}); err != nil {
+		slog.Warn("openai_codex_plan_type_downgrade_sync_failed", "account_id", accountID, "err", err)
+		return
+	}
+	slog.Warn("openai_codex_plan_type_downgraded_to_free", "account_id", accountID, "previous_plan_type", currentPlan)
 }

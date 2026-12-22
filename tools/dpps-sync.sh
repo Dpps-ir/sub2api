@@ -112,7 +112,7 @@ else
   OUT="$(mktemp)"
   trap 'rm -f "$OUT"' EXIT
   if ! (cd backend && go test -tags unit -count=1 -v \
-        -run 'Dpps|TestProvideCleanup_WithMinimalDependencies_NoPanic' \
+        -run '(?i)dpps|TestProvideCleanup_WithMinimalDependencies_NoPanic' \
         ./cmd/server/ ./internal/dpps/ ./internal/service/ ./internal/repository/ ./internal/handler/ ./internal/handler/admin/ ./internal/server/routes/ >"$OUT" 2>&1); then
     tail -60 "$OUT" >&2
     die "our backend tests failed (full output above)"
