@@ -20,12 +20,13 @@ import (
 // The consumer may already have discarded all turns preceding the checkpoint.
 type dppsContinuityUpstream struct {
 	service.HTTPUpstream
-	firstStatus int
-	quota       bool
-	retryAfter  string
-	once        bool
-	accounts    []int64
-	attempts    [][]byte
+	firstStatus   int
+	quota         bool
+	retryAfter    string
+	secondFailure string
+	once          bool
+	accounts      []int64
+	attempts      [][]byte
 }
 
 func (u *dppsContinuityUpstream) Do(req *http.Request, _ string, accountID int64, _ int) (*http.Response, error) {
@@ -51,11 +52,56 @@ func (u *dppsContinuityUpstream) Do(req *http.Request, _ string, accountID int64
 			Body:       io.NopCloser(strings.NewReader(`{"error":{"message":"temporarily unavailable"}}`)),
 		}, nil
 	}
+	if accountID == 2 && u.secondFailure != "" {
+		return &http.Response{
+			StatusCode: http.StatusBadRequest,
+			Header:     http.Header{"Content-Type": {"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(u.secondFailure)),
+		}, nil
+	}
 	return &http.Response{
 		StatusCode: http.StatusOK,
 		Header:     http.Header{"Content-Type": {"text/event-stream"}},
 		Body:       io.NopCloser(strings.NewReader("data: " + `{"type":"response.completed","response":{"id":"resp_ok","model":"gpt-6.3-astra","status":"completed","output":[],"usage":{"input_tokens":9,"output_tokens":3}}}` + "\n\n")),
 	}, nil
+}
+
+func TestOpenAIResponses_DPPSCodexExhaustion(t *testing.T) {
+	const planGate = `{"detail":"The 'gpt-6.3-astra' model is not supported when using Codex with a ChatGPT account."}`
+	for _, tc := range []struct {
+		name          string
+		maxSwitches   int
+		quota         bool
+		secondFailure string
+		wantStatus    int
+	}{
+		{"no eligible route", 10, false, planGate, 429},
+		{"switch limit", 1, true, planGate, 429},
+		{"invalid request", 10, false, `{"error":{"code":"invalid_prompt","message":"Invalid prompt"}}`, 400},
+		{"unknown model", 10, false, `{"error":{"code":"model_not_found","message":"Model not found"}}`, 400},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			upstream := &dppsContinuityUpstream{firstStatus: 429, retryAfter: "60", quota: tc.quota, secondFailure: tc.secondFailure}
+			h := newOpenAIResponsesFailoverTestHandler(t, upstream)
+			h.maxAccountSwitches = tc.maxSwitches
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			c, rec := newOpenAIResponsesFailoverTestContext(t, ctx)
+			body := []byte(`{"model":"gpt-6.3-astra","stream":true,"input":"hello","store":false}`)
+			c.Request.Body = io.NopCloser(bytes.NewReader(body))
+			c.Request.ContentLength = int64(len(body))
+			c.Request.Header.Set("User-Agent", "codex_cli_rs/0.174.0")
+			c.Request.Header.Set("Originator", "codex_cli_rs")
+			h.Responses(c)
+			require.Equal(t, []int64{1, 2}, upstream.accounts)
+			require.Equal(t, tc.wantStatus, rec.Code)
+			if tc.wantStatus == 429 {
+				require.Equal(t, "rate_limit_error", gjson.Get(rec.Body.String(), "error.type").String())
+				require.Equal(t, "60", rec.Header().Get("Retry-After"))
+				require.NotContains(t, rec.Body.String(), "ChatGPT account")
+			}
+		})
+	}
 }
 
 func TestOpenAIResponses_DPPSCodexReplayAcrossAccounts(t *testing.T) {

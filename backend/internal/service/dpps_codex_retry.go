@@ -7,20 +7,51 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 )
 
-// DPPSCodexRetryBudget belongs to a single Responses request. It only narrows
-// an existing pre-output retry decision. The scheduler owns route eligibility.
+// DPPSCodexRetryBudget belongs to a single Responses request. The scheduler
+// owns route eligibility and accounts for each original upstream failure.
 type DPPSCodexRetryBudget struct {
-	used bool
+	used     bool
+	capacity *UpstreamFailoverError
 }
 
 const dppsCodexBriefRetry = 2 * time.Second
+
+func isDPPSCodexOAuth(req *http.Request, account *Account) bool {
+	return account != nil && account.Platform == PlatformOpenAI && isOpenAIOAuthAccount(account) &&
+		req != nil && openai.IsCodexOfficialClientByHeaders(req.UserAgent(), req.Header.Get("Originator"))
+}
+
+// ExhaustionCause selects the error for the client when switching stops. A
+// later account's plan restriction cannot invalidate a request that another
+// route could serve after backoff. Keep only the wait hint across switches.
+func (budget *DPPSCodexRetryBudget) ExhaustionCause(req *http.Request, account *Account, failure *UpstreamFailoverError) *UpstreamFailoverError {
+	previous := budget.capacity
+	budget.capacity = nil
+	if !failure.ShouldRetryNextAccount() || failure.IsCredentialFailure() || failure.RequestScopedTransient ||
+		!isDPPSCodexOAuth(req, account) {
+		return failure
+	}
+	switch failure.StatusCode {
+	case http.StatusTooManyRequests:
+		budget.capacity = &UpstreamFailoverError{StatusCode: http.StatusTooManyRequests}
+		if wait := failure.ResponseHeaders.Get("Retry-After"); wait != "" {
+			budget.capacity.ResponseHeaders = http.Header{"Retry-After": {wait}}
+		}
+	case http.StatusBadRequest:
+		if previous != nil && isOpenAICodexPlanGatedModelError(failure.StatusCode, failure.ResponseBody) &&
+			isOpenAICompatibleModelNotFound400(failure.ResponseBody) {
+			budget.capacity = previous
+			return previous
+		}
+	}
+	return failure
+}
 
 func (budget *DPPSCodexRetryBudget) Limit(req *http.Request, account *Account, failure *UpstreamFailoverError) {
 	if failure == nil || failure.StatusCode != http.StatusTooManyRequests ||
 		!failure.RetryableOnSameAccount || failure.SameAccountRetryDeadline.IsZero() ||
 		!failure.ShouldRetryNextAccount() || failure.RequestScopedTransient ||
-		account == nil || account.Platform != PlatformOpenAI || !isOpenAIOAuthAccount(account) ||
-		req == nil || !openai.IsCodexOfficialClientByHeaders(req.UserAgent(), req.Header.Get("Originator")) {
+		!isDPPSCodexOAuth(req, account) {
 		return
 	}
 
