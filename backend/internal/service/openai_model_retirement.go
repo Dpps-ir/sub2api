@@ -81,9 +81,33 @@ func filterRetiredOpenAIPublicModelsBody(body []byte, accounts []Account, codex 
 	return encoded, true, err
 }
 
+func extraInt(extra map[string]any, key string) (int64, bool) {
+	if extra == nil {
+		return 0, false
+	}
+	raw, ok := extra[key]
+	if !ok || raw == nil {
+		return 0, false
+	}
+	switch v := raw.(type) {
+	case int:
+		return int64(v), true
+	case int64:
+		return v, true
+	case float64:
+		return int64(v), true
+	case json.Number:
+		n, err := v.Int64()
+		return n, err == nil
+	default:
+		return 0, false
+	}
+}
+
 // isOpenAICodexFreeTierAccount reports whether an OpenAI OAuth account is known
-// to be on the Free tier, either from its plan_type credential or from a live
-// 30-day (43200m) Codex rate-limit window detected in response headers.
+// to be on the Free tier, either from its plan_type credential, from the
+// codex_free_tier_detected flag, or from an existing 30-day (43200m) primary
+// window with no active 5h window in extra (silent Plus -> Free downgrade).
 func isOpenAICodexFreeTierAccount(account *Account) bool {
 	if account == nil || account.Platform != PlatformOpenAI || !account.IsOpenAIOAuth() {
 		return false
@@ -94,6 +118,12 @@ func isOpenAICodexFreeTierAccount(account *Account) bool {
 	if account.Extra != nil {
 		if flagged, ok := account.Extra["codex_free_tier_detected"].(bool); ok && flagged {
 			return true
+		}
+		if pwin, ok := extraInt(account.Extra, "codex_primary_window_minutes"); ok && pwin >= 43200 {
+			w5h, has5h := extraInt(account.Extra, "codex_5h_window_minutes")
+			if !has5h || w5h == 0 {
+				return true
+			}
 		}
 	}
 	return false

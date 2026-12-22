@@ -70,6 +70,26 @@ func TestDPPSFreeTierExclusionAndSync(t *testing.T) {
 	svc := &OpenAIGatewayService{accountRepo: repo}
 	svc.syncFreeTierPlanType(context.Background(), plus.ID)
 	require.Equal(t, "free", repo.credsSaved["plan_type"])
+
+	// Normalize() must detect 43200m primary with 0m secondary as Free-tier window.
+	pwin, swin := 43200, 0
+	snap := &OpenAICodexUsageSnapshot{PrimaryWindowMinutes: &pwin, SecondaryWindowMinutes: &swin}
+	norm := snap.Normalize()
+	require.NotNil(t, norm)
+	require.True(t, norm.IsFreeTierWindow, "43200m primary + 0m secondary must trigger IsFreeTierWindow")
+
+	// Existing extra (43200m primary, 0m 5h window) excludes stale plan_type=plus immediately.
+	stalePlusWithFreeWin := &Account{
+		ID: 4, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Status: StatusActive, Schedulable: true,
+		Credentials: map[string]any{"plan_type": "plus"},
+		Extra: map[string]any{
+			"codex_primary_window_minutes": float64(43200),
+			"codex_5h_window_minutes":      float64(0),
+		},
+	}
+	require.True(t, isOpenAICodexFreeTierAccount(stalePlusWithFreeWin))
+	require.False(t, supportsOpenAIRequestModel(stalePlusWithFreeWin, "gpt-6.3-astra", false))
+	require.True(t, supportsOpenAIRequestModel(stalePlusWithFreeWin, "gpt-6-luna", false))
 }
 
 func TestDPPSPersistentReasoningPassthroughPreserved(t *testing.T) {

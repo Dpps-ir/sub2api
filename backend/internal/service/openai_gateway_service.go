@@ -160,11 +160,11 @@ func (s *OpenAICodexUsageSnapshot) Normalize() *NormalizedCodexLimits {
 	hasPrimaryWindow := false
 	hasSecondaryWindow := false
 
-	if s.PrimaryWindowMinutes != nil {
+	if s.PrimaryWindowMinutes != nil && *s.PrimaryWindowMinutes > 0 {
 		primaryMins = *s.PrimaryWindowMinutes
 		hasPrimaryWindow = true
 	}
-	if s.SecondaryWindowMinutes != nil {
+	if s.SecondaryWindowMinutes != nil && *s.SecondaryWindowMinutes > 0 {
 		secondaryMins = *s.SecondaryWindowMinutes
 		hasSecondaryWindow = true
 	}

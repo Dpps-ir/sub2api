@@ -3731,6 +3731,15 @@ func (h *OpenAIGatewayHandler) handleFailoverExhausted(c *gin.Context, failoverE
 				}
 			}
 		}
+		// Never fall through to mapUpstreamError(503) -> 502; preserve 503 capacity
+		// semantics so upstream gateways (DPPS Mode P -> Mode W) can fail over cleanly.
+		msg := strings.TrimSpace(failoverErr.ClientMessage)
+		if msg == "" {
+			msg = "All available accounts are currently rate-limited. Please retry later."
+		}
+		service.SetOpsUpstreamError(c, failoverErr.StatusCode, msg, "")
+		h.handleStreamingAwareError(c, http.StatusServiceUnavailable, "server_error", msg, streamStarted)
+		return
 	}
 	if failoverErr.IsOpenAICapacityShed() && strings.TrimSpace(failoverErr.ClientMessage) != "" {
 		status := failoverErr.ClientStatusCode
