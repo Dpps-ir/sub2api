@@ -663,6 +663,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 	var lastFailoverErr *service.UpstreamFailoverError
 	var oauth429FailoverState service.OpenAIOAuth429FailoverState
 	var codexRetryBudget service.DPPSCodexRetryBudget
+	codexRetryBudget.SetCompacted(service.OpenAIRawPayloadHasCompactionCheckpoint(body))
 	var passthroughFailoverState openAIPassthroughFailoverState
 
 	// 生图意图的 /v1/responses 请求必须调度到确实支持 Responses API 的账号，否则
@@ -966,6 +967,9 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 							}
 							continue
 						}
+					}
+					if wait, ok := service.LongRetryBackoff(failoverErr, time.Now()); ok && account.IsOpenAIOAuthLike() {
+						h.gatewayService.BlockAccountScheduling(account, time.Now().Add(wait), "dpps_oauth_429_long_retry_after")
 					}
 					h.gatewayService.RecordOpenAIAccountSwitch()
 					failedAccountIDs[account.ID] = struct{}{}
@@ -1543,6 +1547,9 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 							}
 							continue
 						}
+					}
+					if wait, ok := service.LongRetryBackoff(failoverErr, time.Now()); ok && account.IsOpenAIOAuthLike() {
+						h.gatewayService.BlockAccountScheduling(account, time.Now().Add(wait), "dpps_oauth_429_long_retry_after")
 					}
 					h.gatewayService.RecordOpenAIAccountSwitch()
 					failedAccountIDs[account.ID] = struct{}{}
@@ -2810,11 +2817,19 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 	profitVetoCount := 0
 	failedAccountIDs := make(map[int64]struct{})
 	sameAccountRetryCount := make(map[int64]int)
-	var lastFailoverErr *service.UpstreamFailoverError
-	var oauth429FailoverState service.OpenAIOAuth429FailoverState
+	var (
+		codexRetryBudget      service.DPPSCodexRetryBudget
+		lastFailoverErr       *service.UpstreamFailoverError
+		oauth429FailoverState service.OpenAIOAuth429FailoverState
+	)
 	wsAttemptMessage := append([]byte(nil), firstMessage...)
+	codexRetryBudget.SetCompacted(service.OpenAIRawPayloadHasCompactionCheckpoint(firstMessage))
 	waitForWSSameAccountRetry := func(account *service.Account, failoverErr *service.UpstreamFailoverError) bool {
 		if account == nil || failoverErr == nil || failoverErr.StatusCode != http.StatusTooManyRequests || failoverErr.SameAccountRetryDeadline.IsZero() {
+			return false
+		}
+		codexRetryBudget.Limit(c.Request, account, failoverErr)
+		if !failoverErr.RetryableOnSameAccount {
 			return false
 		}
 		retryLimit := effectiveSameAccountRetryLimit(failoverErr, account)
@@ -2853,14 +2868,25 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 		}
 		h.gatewayService.RecordOpenAIAccountSwitch()
 		failedAccountIDs[account.ID] = struct{}{}
-		lastFailoverErr = failoverErr
+		lastFailoverErr = codexRetryBudget.ExhaustionCause(c.Request, account, failoverErr)
+		if lastFailoverErr != nil && lastFailoverErr.Reason == service.DPPSPlanGatedExhaustedReason {
+			diag := h.gatewayService.DiagnoseModelAvailabilityForPlatform(c.Request.Context(), apiKey.GroupID, wsForwardModel, requestPlatform)
+			if !diag.HasModelSupport {
+				lastFailoverErr = &service.UpstreamFailoverError{
+					StatusCode:       http.StatusServiceUnavailable,
+					ClientStatusCode: http.StatusServiceUnavailable,
+					Reason:           service.GatewayFailureReason("model_temporarily_unavailable"),
+					ClientMessage:    "This model is currently unavailable. Please try again later or choose another model.",
+				}
+			}
+		}
 		if switchCount >= maxAccountSwitches {
-			closeOpenAIWSFailoverExhausted(c, wsConn, failoverErr)
+			closeOpenAIWSFailoverExhausted(c, wsConn, lastFailoverErr)
 			return false
 		}
 		switchCount++
 		if h.gatewayService.ShouldStopOpenAIOAuth429Failover(account, failoverErr.StatusCode, switchCount, &oauth429FailoverState) {
-			closeOpenAIWSFailoverExhausted(c, wsConn, failoverErr)
+			closeOpenAIWSFailoverExhausted(c, wsConn, lastFailoverErr)
 			return false
 		}
 		reqLog.Warn("openai.websocket_upstream_failover_switching",
@@ -3691,6 +3717,21 @@ func (h *OpenAIGatewayHandler) handleFailoverExhausted(c *gin.Context, failoverE
 		h.handleStreamingAwareError(c, status, "upstream_error", message, streamStarted)
 		return
 	}
+	if failoverErr.Reason == service.DPPSPlanGatedExhaustedReason {
+		if h.gatewayService != nil {
+			if apiKey, ok := middleware2.GetAPIKeyFromContext(c); ok && apiKey != nil {
+				model, _ := c.Request.Context().Value(ctxkey.Model).(string)
+				platform := openAICompatibleRequestPlatform(c.Request.Context(), apiKey)
+				diag := h.gatewayService.DiagnoseModelAvailabilityForPlatform(c.Request.Context(), apiKey.GroupID, model, platform)
+				if !diag.HasModelSupport {
+					const msg = "This model is currently unavailable. Please try again later or choose another model."
+					service.SetOpsUpstreamError(c, failoverErr.StatusCode, msg, "")
+					h.handleStreamingAwareErrorWithCode(c, http.StatusServiceUnavailable, "server_error", "model_temporarily_unavailable", msg, streamStarted, false)
+					return
+				}
+			}
+		}
+	}
 	if failoverErr.IsOpenAICapacityShed() && strings.TrimSpace(failoverErr.ClientMessage) != "" {
 		status := failoverErr.ClientStatusCode
 		if status <= 0 {
@@ -4158,7 +4199,13 @@ func closeOpenAIWSFailoverExhausted(c *gin.Context, conn *coderws.Conn, failover
 		if reason := strings.TrimSpace(string(failoverErr.Reason)); reason != "" {
 			errorCode = reason
 		}
-		if failoverErr.Stage == service.GatewayFailureStageAccountAuth {
+		if failoverErr.Reason == service.GatewayFailureReason("model_temporarily_unavailable") {
+			intendedStatus = http.StatusServiceUnavailable
+			errorType = "server_error"
+			errorCode = "model_temporarily_unavailable"
+			message = "This model is currently unavailable. Please try again later or choose another model."
+			closeStatus = coderws.StatusPolicyViolation
+		} else if failoverErr.Stage == service.GatewayFailureStageAccountAuth {
 			intendedStatus = http.StatusServiceUnavailable
 			errorType = "api_error"
 			message = service.GrokCredentialUnavailableClientMessage

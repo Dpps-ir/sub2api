@@ -136,12 +136,13 @@ type OpenAICodexUsageSnapshot struct {
 
 // NormalizedCodexLimits contains normalized 5h/7d rate limit data
 type NormalizedCodexLimits struct {
-	Used5hPercent   *float64
-	Reset5hSeconds  *int
-	Window5hMinutes *int
-	Used7dPercent   *float64
-	Reset7dSeconds  *int
-	Window7dMinutes *int
+	Used5hPercent    *float64
+	Reset5hSeconds   *int
+	Window5hMinutes  *int
+	Used7dPercent    *float64
+	Reset7dSeconds   *int
+	Window7dMinutes  *int
+	IsFreeTierWindow bool
 }
 
 // Normalize converts primary/secondary fields to canonical 5h/7d fields.
@@ -180,11 +181,16 @@ func (s *OpenAICodexUsageSnapshot) Normalize() *NormalizedCodexLimits {
 			use7dFromPrimary = true
 		}
 	} else if hasPrimaryWindow {
-		// Only primary known: classify by threshold (<=360 min = 6h -> 5h window)
+		// Only primary known: classify by threshold (<=360 min = 6h -> 5h window).
+		// A 30-day window (>=43200 min) with no secondary window indicates a
+		// ChatGPT Free-tier quota window (often after a silent Plus downgrade).
 		if primaryMins <= 360 {
 			use5hFromPrimary = true
 		} else {
 			use7dFromPrimary = true
+			if primaryMins >= 43200 {
+				result.IsFreeTierWindow = true
+			}
 		}
 	} else if hasSecondaryWindow {
 		// Only secondary known: classify by threshold

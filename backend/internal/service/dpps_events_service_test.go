@@ -228,8 +228,9 @@ type dppsEvtHarness struct {
 	svc    *DppsEventsService
 	outbox *dppsEvtOutbox
 	repo   *mockSettingRepo
-	data   *dppsEvtData
-	clock  *time.Time
+	data    *dppsEvtData
+	clockMu *sync.Mutex
+	clock   *time.Time
 	srv    *httptest.Server
 	mu     sync.Mutex
 	hits   []dppsEvtHit
@@ -250,7 +251,9 @@ func dppsNewEvtHarness(t *testing.T, lock LeaderLockCache, outbox *dppsEvtOutbox
 	if h.repo == nil {
 		h.repo = newMockSettingRepo()
 	}
+	var clockMu sync.Mutex
 	clock := time.Date(2026, 11, 20, 12, 0, 0, 0, time.UTC)
+	h.clockMu = &clockMu
 	h.clock = &clock
 	h.status = func(int) int { return 200 }
 	h.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -267,7 +270,11 @@ func dppsNewEvtHarness(t *testing.T, lock LeaderLockCache, outbox *dppsEvtOutbox
 	h.svc = NewDppsEventsService(h.repo, h.outbox, dppsEvtEncryptor{}, func() bool { return true }, h.data, lock, nil, "0.2.23")
 	h.svc.allowInsecure = true
 	h.svc.httpClient = h.srv.Client()
-	h.svc.now = func() time.Time { return *h.clock }
+	h.svc.now = func() time.Time {
+		h.clockMu.Lock()
+		defer h.clockMu.Unlock()
+		return *h.clock
+	}
 	return h
 }
 
@@ -474,14 +481,18 @@ func TestDppsEventsService_SeatLimitedMergedWithinAMinute(t *testing.T) {
 	}
 	h.svc.Emit(ctx, DppsEventSeatLimited, d())
 	h.svc.Emit(ctx, DppsEventSeatLimited, d())
+	h.clockMu.Lock()
 	*h.clock = h.clock.Add(30 * time.Second)
+	h.clockMu.Unlock()
 	h.svc.Emit(ctx, DppsEventSeatLimited, d())
 	require.Len(t, h.outbox.bodies(DppsEventSeatLimited), 1)
 	other := d()
 	other["kind"] = "overload"
 	h.svc.Emit(ctx, DppsEventSeatLimited, other)
 	require.Len(t, h.outbox.bodies(DppsEventSeatLimited), 2, "another kind is its own event")
+	h.clockMu.Lock()
 	*h.clock = h.clock.Add(2 * time.Minute)
+	h.clockMu.Unlock()
 	h.svc.Emit(ctx, DppsEventSeatLimited, d())
 	require.Len(t, h.outbox.bodies(DppsEventSeatLimited), 3)
 }

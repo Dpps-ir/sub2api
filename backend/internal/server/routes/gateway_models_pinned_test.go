@@ -42,7 +42,7 @@ type pinnedModelsRoutesUpstream struct {
 }
 
 func (u *pinnedModelsRoutesUpstream) Do(req *http.Request, _ string, _ int64, _ int) (*http.Response, error) {
-	body := `{"data":[{"id":"ordinary-upstream-model"}]}`
+	body := `{"data":[{"id":"ordinary-custom-model"}]}`
 	if req.URL.Query().Has("client_version") {
 		u.codexCalls.Add(1)
 		body = `{"models":[{"slug":"gpt-5.5"}]}`
@@ -88,7 +88,7 @@ func TestGatewayRoutesPinnedModelsDispatchesOrdinaryAndCodexRequests(t *testing.
 		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &response))
 		require.Equal(t, "list", response.Object)
 		require.Len(t, response.Data, 1)
-		require.Equal(t, "ordinary-upstream-model", response.Data[0].ID)
+		require.Equal(t, "ordinary-custom-model", response.Data[0].ID)
 	}
 	for _, path := range []string{"/v1/models?client_version=" + service.CodexCanonicalClientVersion(), "/models?client_version=" + service.CodexCanonicalClientVersion(), "/backend-api/codex/models"} {
 		w := httptest.NewRecorder()
@@ -144,7 +144,7 @@ func TestGatewayRoutesRetrievePinnedModel(t *testing.T) {
 	require.NoError(t, json.Unmarshal(list.Body.Bytes(), &catalog))
 	require.Len(t, catalog.Data, 1)
 	for _, base := range []string{"/v1/models/", "/models/"} {
-		path := base + "ordinary-upstream-model?client_version=ignored"
+		path := base + "ordinary-custom-model?client_version=ignored"
 		require.Equal(t, http.StatusUnauthorized, request(path, "", "").Code)
 		got := request(path, "Bearer client-key", list.Header().Get("ETag"))
 		require.Equal(t, http.StatusOK, got.Code, got.Body.String())

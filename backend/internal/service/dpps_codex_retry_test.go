@@ -19,26 +19,46 @@ func TestDPPSCodexRetryBudgetExhaustion(t *testing.T) {
 	busy := &UpstreamFailoverError{StatusCode: 429, ResponseHeaders: http.Header{
 		"Retry-After": {"17"}, "X-Private": {"discard"},
 	}, ResponseBody: []byte("private")}
+	overload := &UpstreamFailoverError{StatusCode: 503, ResponseHeaders: http.Header{
+		"Retry-After": {"9"},
+	}}
 	gated := &UpstreamFailoverError{StatusCode: 400, ResponseBody: []byte(`{"detail":"The model is not supported when using Codex with a ChatGPT account."}`)}
 
+	// Plan-gated 400 with NO prior 429 must still map to capacity 503 (never bogus 400).
 	var budget DPPSCodexRetryBudget
-	require.Same(t, gated, budget.ExhaustionCause(req, oauth, gated))
-	require.Same(t, busy, budget.ExhaustionCause(req, oauth, busy))
+	firstGated := budget.ExhaustionCause(req, oauth, gated)
+	require.Equal(t, http.StatusServiceUnavailable, firstGated.StatusCode)
+	require.Contains(t, string(firstGated.ResponseBody), "All available accounts are currently rate-limited")
+
+	// Plan-gated 400 for non-Codex API clients must also map to capacity 503.
+	var otherBudget DPPSCodexRetryBudget
+	otherGated := otherBudget.ExhaustionCause(httptest.NewRequest(http.MethodPost, "/v1/responses", nil), oauth, gated)
+	require.Equal(t, http.StatusServiceUnavailable, otherGated.StatusCode)
+
+	// Prior 429 Retry-After hint is preserved across subsequent plan-gated fallbacks.
+	var retryBudget DPPSCodexRetryBudget
+	require.Same(t, busy, retryBudget.ExhaustionCause(req, oauth, busy))
 	for range 2 {
-		cause := budget.ExhaustionCause(req, oauth, gated)
+		cause := retryBudget.ExhaustionCause(req, oauth, gated)
 		require.Equal(t, 429, cause.StatusCode)
 		require.Equal(t, http.Header{"Retry-After": {"17"}}, cause.ResponseHeaders)
 		require.Empty(t, cause.ResponseBody)
 	}
+
+	// Prior 503 overload is preserved across subsequent plan-gated fallbacks.
+	var overloadBudget DPPSCodexRetryBudget
+	require.Same(t, overload, overloadBudget.ExhaustionCause(req, oauth, overload))
+	cause503 := overloadBudget.ExhaustionCause(req, oauth, gated)
+	require.Equal(t, http.StatusServiceUnavailable, cause503.StatusCode)
+	require.Equal(t, http.Header{"Retry-After": {"9"}}, cause503.ResponseHeaders)
+
 	for _, tc := range []struct {
 		name    string
 		request *http.Request
 		account *Account
 		failure *UpstreamFailoverError
 	}{
-		{"other client", httptest.NewRequest(http.MethodPost, "/v1/responses", nil), oauth, busy},
 		{"API key", req, key, busy},
-		{"intervening failure", req, oauth, &UpstreamFailoverError{StatusCode: 503}},
 		{"request scoped", req, oauth, &UpstreamFailoverError{StatusCode: 429, RequestScopedTransient: true}},
 		{"credentials", req, oauth, &UpstreamFailoverError{StatusCode: 429, Stage: GatewayFailureStageAccountAuth}},
 		{"explicit stop", req, oauth, &UpstreamFailoverError{StatusCode: 429, NextAccountAction: NextAccountStop}},
@@ -49,7 +69,8 @@ func TestDPPSCodexRetryBudgetExhaustion(t *testing.T) {
 			var b DPPSCodexRetryBudget
 			b.ExhaustionCause(req, oauth, busy)
 			require.Same(t, tc.failure, b.ExhaustionCause(tc.request, tc.account, tc.failure))
-			require.Same(t, gated, b.ExhaustionCause(req, oauth, gated))
+			after := b.ExhaustionCause(req, oauth, gated)
+			require.Equal(t, http.StatusServiceUnavailable, after.StatusCode)
 		})
 	}
 }
@@ -90,6 +111,29 @@ func TestDPPSCodexRetryBudget(t *testing.T) {
 		budget.Limit(req, account, short)
 		require.False(t, short.RetryableOnSameAccount)
 		require.False(t, budget.used)
+	})
+
+	t.Run("compacted session allows 5s brief retry", func(t *testing.T) {
+		var budget DPPSCodexRetryBudget
+		budget.SetCompacted(true)
+		fourSec := newFailure("4")
+		budget.Limit(req, account, fourSec)
+		require.True(t, fourSec.RetryableOnSameAccount)
+		require.Equal(t, 4*time.Second, fourSec.SameAccountRetryDelay)
+
+		var budgetTooLong DPPSCodexRetryBudget
+		budgetTooLong.SetCompacted(true)
+		sixSec := newFailure("6")
+		budgetTooLong.Limit(req, account, sixSec)
+		require.False(t, sixSec.RetryableOnSameAccount)
+	})
+
+	t.Run("plan gated synthesis carries reason", func(t *testing.T) {
+		var budget DPPSCodexRetryBudget
+		gated := &UpstreamFailoverError{StatusCode: 400, ResponseBody: []byte(`{"detail":"The model is not supported when using Codex with a ChatGPT account."}`)}
+		out := budget.ExhaustionCause(req, account, gated)
+		require.Equal(t, http.StatusServiceUnavailable, out.StatusCode)
+		require.Equal(t, DPPSPlanGatedExhaustedReason, out.Reason)
 	})
 
 	t.Run("other traffic keeps existing policy", func(t *testing.T) {

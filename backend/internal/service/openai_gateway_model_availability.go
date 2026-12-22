@@ -62,7 +62,12 @@ func (s *OpenAIGatewayService) DiagnoseModelAvailabilityForPlatform(
 		// Mirrors the per-candidate filter used during account selection
 		// (openai_account_scheduler.isAccountRequestCompatible): empty
 		// model_mapping accepts everything; otherwise the explicit / wildcard
-		// mapping must match.
+		// mapping must match, and Free-tier seats cannot serve Plus-gated models.
+		resolved := resolveOpenAIAccountUpstreamModelForRequest(&accounts[i], requestedModel, false)
+		if isOpenAICodexFreeTierAccount(&accounts[i]) &&
+			(isOpenAICodexPlusGatedModel(requestedModel) || isOpenAICodexPlusGatedModel(resolved)) {
+			continue
+		}
 		if accounts[i].IsModelSupported(requestedModel) {
 			diag.HasModelSupport = true
 			return diag

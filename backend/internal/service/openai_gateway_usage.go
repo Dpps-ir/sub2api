@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"strconv"
 	"strings"
@@ -1120,6 +1121,14 @@ func buildCodexUsageExtraUpdates(snapshot *OpenAICodexUsageSnapshot, fallbackNow
 
 	// 归一化到 5h/7d 规范字段
 	if normalized := snapshot.Normalize(); normalized != nil {
+		if normalized.IsFreeTierWindow {
+			updates["codex_free_tier_detected"] = true
+			slog.Warn("openai_codex_free_tier_window_detected",
+				"primary_window_minutes", *snapshot.PrimaryWindowMinutes,
+			)
+		} else {
+			updates["codex_free_tier_detected"] = false
+		}
 		if normalized.Used5hPercent != nil {
 			updates["codex_5h_used_percent"] = *normalized.Used5hPercent
 		}
@@ -1177,8 +1186,37 @@ func (s *OpenAIGatewayService) updateCodexUsageSnapshot(ctx context.Context, acc
 		if err := s.accountRepo.UpdateExtra(updateCtx, accountID, updates); err == nil {
 			notifyOpenAIAutoReset(accountID)
 			DppsEmitSeatUsageFromExtra(updateCtx, accountID, updates) // DPPS hook
+			if flagged, ok := updates["codex_free_tier_detected"].(bool); ok && flagged {
+				s.syncFreeTierPlanType(updateCtx, accountID)
+			}
 		}
 	}()
+}
+
+// syncFreeTierPlanType updates plan_type from "plus" to "free" immediately when
+// a live 30-day Codex rate-limit window reveals a silent downgrade before JWT refresh.
+func (s *OpenAIGatewayService) syncFreeTierPlanType(ctx context.Context, accountID int64) {
+	if s == nil || s.accountRepo == nil || accountID <= 0 {
+		return
+	}
+	acc, err := s.accountRepo.GetByID(ctx, accountID)
+	if err != nil || acc == nil || acc.Platform != PlatformOpenAI || !acc.IsOpenAIOAuth() || acc.IsCredentialShadow() {
+		return
+	}
+	currentPlan := strings.ToLower(strings.TrimSpace(acc.GetCredential("plan_type")))
+	if currentPlan != "plus" {
+		return
+	}
+	creds := shallowCopyMap(acc.Credentials)
+	if creds == nil {
+		creds = make(map[string]any, 1)
+	}
+	creds["plan_type"] = "free"
+	if err := persistAccountCredentials(ctx, s.accountRepo, acc, creds); err != nil {
+		slog.Warn("openai_codex_plan_type_downgrade_sync_failed", "account_id", accountID, "err", err)
+		return
+	}
+	slog.Warn("openai_codex_plan_type_downgraded_to_free", "account_id", accountID, "previous_plan_type", currentPlan)
 }
 
 func (s *OpenAIGatewayService) UpdateCodexUsageSnapshotFromHeaders(ctx context.Context, accountID int64, headers http.Header) {

@@ -21,6 +21,7 @@ type gatewayModelsAccountRepoStub struct {
 	service.AccountRepository
 
 	byGroup map[int64][]service.Account
+	parents map[int64]service.Account
 }
 
 func TestGatewayModelsAnthropicLongContextVariants(t *testing.T) {
@@ -159,6 +160,24 @@ func (s *gatewayModelsAccountRepoStub) ListSchedulableByGroupID(ctx context.Cont
 
 func (s *gatewayModelsAccountRepoStub) ListByGroup(ctx context.Context, groupID int64) ([]service.Account, error) {
 	return s.ListSchedulableByGroupID(ctx, groupID)
+}
+
+func (s *gatewayModelsAccountRepoStub) GetByID(_ context.Context, id int64) (*service.Account, error) {
+	for _, accounts := range s.byGroup {
+		for i := range accounts {
+			if accounts[i].ID == id {
+				cp := accounts[i]
+				return &cp, nil
+			}
+		}
+	}
+	if s.parents != nil {
+		if acc, ok := s.parents[id]; ok {
+			cp := acc
+			return &cp, nil
+		}
+	}
+	return nil, service.ErrAccountNotFound
 }
 
 func (s *gatewayModelsAccountRepoStub) ListModelAvailabilityCandidates(ctx context.Context, groupID *int64, _ []string, _ bool) ([]service.Account, error) {
@@ -466,6 +485,7 @@ func TestGatewayModels_UnmappedOpenAIAccountsSupplementMappedModels(t *testing.T
 		t.Run(tt.name, func(t *testing.T) {
 			h := newGatewayModelsHandlerForTest(&gatewayModelsAccountRepoStub{
 				byGroup: map[int64][]service.Account{groupID: tt.accounts},
+				parents: map[int64]service.Account{parentID: accounts[0]},
 			})
 			for range 2 {
 				rec := httptest.NewRecorder()

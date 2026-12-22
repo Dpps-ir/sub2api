@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"log/slog"
 	"strings"
 
 	"github.com/gin-gonic/gin"
@@ -141,6 +142,46 @@ func stripOpenAIInvalidEncryptedContentItems(reqBody map[string]any, invalid map
 	default:
 		return 0
 	}
+}
+
+// OpenAIRawPayloadHasCompactionCheckpoint reports whether the raw /v1/responses
+// request payload contains a remote compaction v2 encrypted checkpoint item.
+// Dropping such an item on cross-account failover erases pre-compaction history.
+func OpenAIRawPayloadHasCompactionCheckpoint(payload []byte) bool {
+	return openAIRawPayloadHasCompactionCheckpoint(payload)
+}
+
+func openAIRawPayloadHasCompactionCheckpoint(payload []byte) bool {
+	if len(payload) == 0 {
+		return false
+	}
+	input := gjson.Get(openAIWSPayloadStringView(payload), "input")
+	if !input.Exists() {
+		return false
+	}
+	isCompaction := func(item gjson.Result) bool {
+		t := strings.TrimSpace(item.Get("type").String())
+		if t != "compaction" && t != "compaction_summary" {
+			return false
+		}
+		enc := item.Get("encrypted_content")
+		return enc.Type == gjson.String && enc.String() != ""
+	}
+	if input.IsArray() {
+		found := false
+		input.ForEach(func(_, item gjson.Result) bool {
+			if isCompaction(item) {
+				found = true
+				return false
+			}
+			return true
+		})
+		return found
+	}
+	if input.IsObject() {
+		return isCompaction(input)
+	}
+	return false
 }
 
 // openAIRawPayloadHasInvalidEncryptedContent 探测 raw payload 是否携带命中
@@ -329,6 +370,7 @@ func (s *OpenAIGatewayService) stripSessionInvalidEncryptedContentLogged(
 	accountID int64,
 	turn int,
 ) ([]byte, int) {
+	hadCompaction := openAIRawPayloadHasCompactionCheckpoint(payload)
 	strippedPayload, strippedCount, stripErr := stripOpenAIInvalidEncryptedContentRaw(payload, invalid)
 	if stripErr != nil {
 		logOpenAIWSModeInfo(
@@ -341,6 +383,14 @@ func (s *OpenAIGatewayService) stripSessionInvalidEncryptedContentLogged(
 		return payload, 0
 	}
 	if strippedCount > 0 {
+		if hadCompaction && !openAIRawPayloadHasCompactionCheckpoint(strippedPayload) {
+			slog.Warn("dpps_compaction_item_stripped",
+				"log_key", logKey,
+				"account_id", accountID,
+				"turn", turn,
+				"stripped_items", strippedCount,
+			)
+		}
 		logOpenAIWSModeInfo(
 			"%s account_id=%d turn=%d stripped_items=%d",
 			logKey,

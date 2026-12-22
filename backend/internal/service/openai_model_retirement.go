@@ -81,10 +81,51 @@ func filterRetiredOpenAIPublicModelsBody(body []byte, accounts []Account, codex 
 	return encoded, true, err
 }
 
+// isOpenAICodexFreeTierAccount reports whether an OpenAI OAuth account is known
+// to be on the Free tier, either from its plan_type credential or from a live
+// 30-day (43200m) Codex rate-limit window detected in response headers.
+func isOpenAICodexFreeTierAccount(account *Account) bool {
+	if account == nil || account.Platform != PlatformOpenAI || !account.IsOpenAIOAuth() {
+		return false
+	}
+	if strings.EqualFold(strings.TrimSpace(account.GetCredential("plan_type")), "free") {
+		return true
+	}
+	if account.Extra != nil {
+		if flagged, ok := account.Extra["codex_free_tier_detected"].(bool); ok && flagged {
+			return true
+		}
+	}
+	return false
+}
+
+// isOpenAICodexPlusGatedModel reports whether a Codex model slug requires a
+// paid subscription tier and must not be routed to Free-tier OAuth seats.
+// gpt-6-luna (and gpt-5.6-luna / image models) remain eligible on Free seats.
+func isOpenAICodexPlusGatedModel(model string) bool {
+	m := strings.ToLower(strings.TrimSpace(model))
+	if m == "" {
+		return false
+	}
+	switch m {
+	case "gpt-6.3-astra", "gpt-6-astra", "gpt-6-sol",
+		"gpt-5.6-sol", "gpt-5.6-terra",
+		"gpt-reserve", "codex-auto-review",
+		"gpt-5.5", "gpt-5.4", "gpt-5.4-mini", "gpt-5.2":
+		return true
+	}
+	return strings.HasPrefix(m, "gpt-6.2-") || strings.HasPrefix(m, "gpt-6.1-")
+}
+
 // Compact-only administrator mappings are evaluated against their actual
 // target, without treating an old client-visible name as a retired target.
 func supportsOpenAIRequestModel(account *Account, requestedModel string, requireCompact bool) bool {
-	if isRetiredOpenAISubscriptionModel(account, resolveOpenAIAccountUpstreamModelForRequest(account, requestedModel, requireCompact)) {
+	resolved := resolveOpenAIAccountUpstreamModelForRequest(account, requestedModel, requireCompact)
+	if isRetiredOpenAISubscriptionModel(account, resolved) {
+		return false
+	}
+	if isOpenAICodexFreeTierAccount(account) &&
+		(isOpenAICodexPlusGatedModel(requestedModel) || isOpenAICodexPlusGatedModel(resolved)) {
 		return false
 	}
 	return account.isModelMappingSupported(requestedModel)
